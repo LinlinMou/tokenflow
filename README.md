@@ -1134,27 +1134,36 @@ Get-Content .\data\tokenflow.log -Tail 50 -Encoding UTF8
 │  ├─ decimal.js         # 十进制字符串竖式加法与比率
 │  ├─ store.js           # node:sqlite 表结构、写入、累计、清理
 │  ├─ dashboard.js       # 面板静态资源与 /api/* 路由
+│  ├─ admin-config.js    # 8787 本机管理页的配置读写
+│  ├─ rate-limit.js      # 面板访问限流（固定窗口 + LRU）
 │  ├─ event-hub.js       # SSE 广播与心跳
 │  └─ util.js            # JSON/文本响应、IP、时区、局域网地址
 ├─ public\
 │  ├─ index.html         # 面板骨架
+│  ├─ chat.html          # /chat AI 聊天页
+│  ├─ chat.js            # 聊天页交互（经 8788 转发到 8787 代理）
 │  ├─ media.html         # /media 媒体记账页（复用 styles.css）
+│  ├─ media.js           # 媒体记账页交互（读取 /api/media）
 │  ├─ api.html           # /api 端点参考页（复用 styles.css）
 │  ├─ styles.css         # 响应式样式与主题
 │  ├─ app.js             # 面板交互、图表、表格、SSE
-│  ├─ media.js           # 媒体记账页交互（读取 /api/media）
 │  ├─ 404.html           # 独立 404 页面，跟随系统/浅色/深色
 │  ├─ favicon.ico        # 品牌图标（16–256 px）
 │  └─ robots.txt         # noindex，避免面板被搜索引擎收录
+├─ assets\
+│  ├─ proxy-admin.html   # 8787 本机代理管理页模板
+│  └─ tokenflow.ico      # 窗口与快捷方式图标
 ├─ test\                 # node:test 测试
 ├─ scripts\
 │  ├─ install-autostart.ps1
 │  ├─ uninstall-autostart.ps1
+│  ├─ create-desktop-shortcut.ps1
 │  └─ open-firewall.ps1  # 局域网放行 8788（需 UAC）
 ├─ docs\
 │  └─ CONTRACT.md        # 内部接口契约
-├─ data\                 # 运行时生成：tokenflow.db、WAL、日志
+├─ data\                 # 运行时生成（已被 .gitignore 忽略）：tokenflow.db、WAL、日志
 ├─ .env.example          # 环境变量示例
+├─ launch.vbs            # 启动服务（若未运行）并打开面板
 ├─ open-firewall.cmd     # 一键请求 UAC 并放行局域网面板
 ├─ start.cmd             # 前台启动，检查 Node 版本
 ├─ start-hidden.vbs      # 无窗口启动，日志写入 data\

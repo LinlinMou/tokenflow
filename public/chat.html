@@ -1,0 +1,321 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="color-scheme" content="light dark">
+  <title>聊天 · TokenFlow</title>
+  <meta name="description" content="TokenFlow API 聊天：浏览器直连 AI 服务，聊天记录默认保存在本地。">
+  <meta name="theme-color" id="theme-color-meta" content="#f0ebe1">
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("tokenflow-theme");
+        if (saved !== "auto" && saved !== "light" && saved !== "dark") saved = "auto";
+        document.documentElement.setAttribute("data-theme", saved);
+      } catch (error) {
+        document.documentElement.setAttribute("data-theme", "auto");
+      }
+    }());
+  </script>
+  <link rel="icon" href="/favicon.ico?v=1" sizes="any" type="image/x-icon">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body class="chat-body">
+  <div class="page-grain" aria-hidden="true"></div>
+
+  <div class="chat-app" id="chat-app">
+    <aside class="chat-sidebar" id="chat-sidebar" aria-label="聊天侧栏">
+      <div class="chat-side-full">
+        <div class="chat-side-head">
+          <a class="brand chat-brand" href="/" aria-label="返回 TokenFlow 总览">
+            <span class="brand-mark chat-brand-mark" aria-hidden="true"></span>
+            <span class="brand-copy">
+              <span class="wordmark">Token<em>Flow</em><span class="wordmark-dot" aria-hidden="true"></span></span>
+              <span class="brand-kicker">AI 对话</span>
+            </span>
+          </a>
+          <button class="chat-rail-btn chat-collapse-btn" id="btn-collapse" type="button" data-action="collapse" aria-label="收起侧栏" title="收起侧栏">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2.5"/><path d="M9.5 3v18"/><path d="m14 9-3 3 3 3"/></svg>
+          </button>
+        </div>
+
+        <button class="chat-new-btn" id="btn-new-chat" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+          <span>开启新对话</span>
+        </button>
+
+        <div class="chat-search">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path></svg>
+          <input id="chat-search" type="text" placeholder="搜索对话内容..." spellcheck="false" autocomplete="off">
+        </div>
+
+        <nav class="chat-list" id="chat-list" aria-label="聊天记录列表"></nav>
+
+        <div class="chat-sidebar-foot">
+          <button class="chat-ghost-btn chat-foot-row" id="btn-cards" type="button">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+            <span>角色卡 · System Prompt</span>
+          </button>
+          <button class="chat-ghost-btn chat-foot-row" id="btn-import" type="button">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 3v12"/></svg>
+            <span>凭标识符加载云端记录</span>
+          </button>
+          <div class="chat-foot-row2">
+            <button class="chat-ghost-btn chat-foot-row" id="btn-settings" type="button">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+              <span>连接设置</span>
+            </button>
+            <button class="theme-toggle" id="theme-toggle" type="button" aria-label="切换深色模式" title="切换深色 / 浅色模式">
+              <svg viewBox="0 0 24 24" aria-hidden="true"></svg>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="chat-side-rail">
+        <button class="chat-rail-btn" type="button" data-action="expand" title="展开侧栏">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2.5"/><path d="M9.5 3v18"/><path d="m14 9-3 3 3 3"/></svg>
+        </button>
+        <button class="chat-rail-btn" type="button" data-action="new" title="开启新对话">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+        </button>
+        <button class="chat-rail-btn" type="button" data-action="search" title="搜索对话">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        </button>
+        <button class="chat-rail-btn" type="button" data-action="cards" title="角色卡">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+        </button>
+        <div class="chat-rail-spacer" aria-hidden="true"></div>
+        <button class="chat-rail-btn" type="button" data-action="theme" title="切换深色 / 浅色模式">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor" stroke="none"/></svg>
+        </button>
+        <button class="chat-rail-btn" type="button" data-action="settings" title="连接设置">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </button>
+      </div>
+    </aside>
+    <div class="chat-backdrop" id="chat-backdrop" hidden></div>
+
+    <main class="chat-main">
+      <header class="chat-topbar">
+        <button class="chat-menu-btn" id="btn-menu" type="button" aria-label="打开侧栏" aria-expanded="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+        </button>
+        <div class="chat-model-line" id="chat-model-line">未连接</div>
+        <button class="chat-top-btn" id="btn-usage" type="button" title="本对话的 token 用量统计">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+          <span>用量</span>
+        </button>
+        <button class="chat-top-btn" id="btn-share" type="button" title="把当前对话上传到云端，生成标识符">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12"/><path d="m8 7 4-4 4 4"/><path d="M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>
+          <span>上传云端</span>
+        </button>
+      </header>
+
+      <div class="chat-scroll" id="chat-scroll">
+        <div class="chat-empty" id="chat-empty" hidden>
+          <span class="chat-empty-logo" aria-hidden="true"></span>
+          <p class="chat-empty-title">Hi，我是 TokenFlow</p>
+          <p class="chat-empty-note">浏览器直接连接你配置的 AI 服务，不经过 TokenFlow 服务端；聊天记录默认只保存在这台设备的浏览器里。</p>
+          <div class="chat-empty-chips" id="chat-suggestions"></div>
+        </div>
+        <div class="chat-messages" id="chat-messages" role="log" aria-label="对话消息"></div>
+      </div>
+
+      <div class="chat-composer">
+        <button class="chat-scroll-down" id="btn-scroll-down" type="button" aria-label="滚动到底部" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12l7 7 7-7"/></svg>
+        </button>
+        <div class="chat-input-wrap">
+          <div class="chat-attach-strip" id="attach-strip" hidden></div>
+          <textarea id="chat-input" rows="1" placeholder="给 AI 发送消息，可拖入或粘贴图片"></textarea>
+          <div class="chat-composer-bar">
+            <div class="chat-chips">
+              <button class="chat-chip" id="chip-model" type="button" title="切换模型">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M9 9h6v6H9z"/></svg>
+                <span id="chip-model-name">未选择</span>
+              </button>
+              <button class="chat-chip" id="chip-card" type="button" title="角色卡与 System Prompt">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-6 8-6s8 2 8 6"/></svg>
+                <span id="chip-card-name">默认角色</span>
+              </button>
+              <button class="chat-chip" id="chip-attach" type="button" title="添加图片（也可直接粘贴 / 拖入）">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10" r="1.5"/><path d="m21 15-4.5-4.5L9 18"/></svg>
+                <span>图片</span>
+              </button>
+              <input type="file" id="file-image" accept="image/*" multiple hidden>
+            </div>
+            <button class="chat-send-btn" id="btn-send" type="button" aria-label="发送" disabled>
+              <svg class="send-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V5M5 12l7-7 7 7"/></svg>
+              <svg class="stop-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="1.5"/></svg>
+            </button>
+          </div>
+        </div>
+        <p class="chat-footnote">内容由 AI 生成，请仔细甄别 · 浏览器直连上游，不经过 TokenFlow 服务端</p>
+      </div>
+    </main>
+  </div>
+
+  <div class="chat-modal-backdrop" id="settings-modal" hidden>
+    <div class="chat-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+      <div class="chat-modal-head">
+        <h2 id="settings-title">连接设置</h2>
+        <button class="chat-modal-close" id="btn-settings-close" type="button" aria-label="关闭设置">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <p class="chat-modal-note">配置仅保存在此浏览器的本地存储中。模型调用由浏览器直连你填写的 BaseURL，不经过 TokenFlow 服务端，也不计入用量面板；上游需允许浏览器跨域（CORS）。</p>
+      <label class="chat-field">
+        <span>协议</span>
+        <select id="f-protocol">
+          <option value="openai">OpenAI 兼容（含 DeepSeek / 网关等）</option>
+          <option value="anthropic">Anthropic Messages</option>
+          <option value="gemini">Google Gemini</option>
+        </select>
+      </label>
+      <label class="chat-field">
+        <span>BaseURL</span>
+        <input id="f-baseurl" type="text" placeholder="https://api.openai.com" spellcheck="false" autocomplete="off">
+      </label>
+      <label class="chat-field">
+        <span>API Key</span>
+        <input id="f-key" type="password" placeholder="sk-…" spellcheck="false" autocomplete="off">
+      </label>
+      <label class="chat-field">
+        <span>角色设定（System Prompt · 每轮对话都会作为第一条指令发给模型）</span>
+        <textarea id="f-system" rows="4" spellcheck="false"></textarea>
+      </label>
+      <div class="chat-field-row">
+        <button class="chat-mini-btn" id="btn-system-reset" type="button">恢复默认提示词</button>
+        <button class="chat-mini-btn" id="btn-open-cards" type="button">管理角色卡 →</button>
+      </div>
+      <button class="chat-primary-btn" id="btn-fetch-models" type="button">拉取模型列表</button>
+      <div class="chat-model-picker" id="model-picker" hidden>
+        <label class="chat-field">
+          <span>模型</span>
+          <select id="f-model"></select>
+        </label>
+        <p class="chat-model-meta" id="model-meta"></p>
+      </div>
+      <p class="chat-form-error" id="settings-error" hidden></p>
+      <div class="chat-modal-actions">
+        <button class="chat-ghost-btn" id="btn-clear-local" type="button">清空本地聊天数据</button>
+        <button class="chat-primary-btn" id="btn-save-settings" type="button" disabled>保存并开始</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="chat-modal-backdrop" id="cards-modal" hidden>
+    <div class="chat-modal chat-modal-wide" role="dialog" aria-modal="true" aria-labelledby="cards-title">
+      <h2 id="cards-title">角色卡 · System Prompt</h2>
+      <p class="chat-modal-note">角色卡是可复用的 System Prompt 预设：启用后每轮对话都会作为第一条指令发给模型。角色卡保存在本机浏览器；也可以整包上传云端，凭标识符在其它设备恢复。生效中的角色卡会显示在输入框的「角色」芯片上。</p>
+      <div class="chat-card-list" id="card-list"></div>
+      <div class="chat-card-editor" id="card-editor" hidden>
+        <label class="chat-field">
+          <span>角色卡名称</span>
+          <input id="f-card-name" type="text" maxlength="30" placeholder="例如：严谨的技术审稿人" spellcheck="false" autocomplete="off">
+        </label>
+        <label class="chat-field">
+          <span>角色卡内容（System Prompt）</span>
+          <textarea id="f-card-prompt" rows="6" placeholder="你是一位……" spellcheck="false"></textarea>
+        </label>
+        <p class="chat-form-error" id="card-error" hidden></p>
+        <div class="chat-card-editor-actions">
+          <button class="chat-ghost-btn" id="btn-card-cancel" type="button">取消</button>
+          <button class="chat-primary-btn" id="btn-card-save" type="button">保存角色卡</button>
+        </div>
+      </div>
+      <div class="chat-card-cloud">
+        <div class="chat-share-history" id="card-cloud-history"></div>
+        <label class="chat-field">
+          <span>云端标识符（留空 = 上传整包为新记录；填入已有标识符 = 更新；凭标识符恢复 = 从云端合并到本机）</span>
+          <input id="f-card-cloud-id" type="text" placeholder="留空生成新标识符" spellcheck="false" autocomplete="off">
+        </label>
+        <label class="chat-field chat-field-inline">
+          <span>保存时长</span>
+          <select id="f-card-ttl">
+            <option value="1440">1 天</option>
+            <option value="10080" selected>7 天</option>
+          </select>
+        </label>
+        <div class="chat-share-result" id="card-share-result" hidden>
+          <code id="card-share-id"></code>
+          <button class="chat-ghost-btn" id="btn-card-copy-id" type="button">复制</button>
+          <p id="card-share-expires"></p>
+        </div>
+        <div class="chat-modal-actions">
+          <button class="chat-ghost-btn" id="btn-card-cloud-load" type="button">凭标识符恢复</button>
+          <button class="chat-primary-btn" id="btn-card-cloud-save" type="button">上传到云端</button>
+        </div>
+      </div>
+      <div class="chat-modal-actions">
+        <button class="chat-ghost-btn" id="btn-cards-close" type="button">关闭</button>
+        <button class="chat-primary-btn" id="btn-card-new" type="button">＋ 新建角色卡</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="chat-modal-backdrop" id="usage-modal" hidden>
+    <div class="chat-modal chat-modal-wide" role="dialog" aria-modal="true" aria-labelledby="usage-title">
+      <h2 id="usage-title">对话用量</h2>
+      <p class="chat-modal-note">统计本对话全部 AI 响应的 token 消耗，包含被重新生成替换掉的轮次。上传云端时这些数据随对话一起保存。</p>
+      <div class="usage-totals" id="usage-totals"></div>
+      <div class="usage-list" id="usage-list"></div>
+      <div class="chat-modal-actions">
+        <button class="chat-ghost-btn" id="btn-usage-close" type="button">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="chat-modal-backdrop" id="share-modal" hidden>
+    <div class="chat-modal" role="dialog" aria-modal="true" aria-labelledby="share-title">
+      <h2 id="share-title">上传当前对话到云端</h2>
+      <p class="chat-modal-note">生成唯一标识符，凭它可在任意设备加载本段记录；到期自动删除。这是 TokenFlow 唯一会保存对话内容的地方，其余数据全部只在本机。</p>
+      <label class="chat-field">
+        <span>保存时长（分钟）</span>
+        <input id="f-ttl" type="number" inputmode="numeric" min="10" max="10080" step="1" value="1440">
+      </label>
+      <div class="chat-ttl-presets" id="ttl-presets" role="group" aria-label="常用保存时长">
+        <button type="button" data-minutes="10">10 分钟</button>
+        <button type="button" data-minutes="60">1 小时</button>
+        <button type="button" data-minutes="1440" class="is-active">1 天</button>
+        <button type="button" data-minutes="10080">7 天</button>
+      </div>
+      <p class="chat-form-error" id="share-error" hidden></p>
+      <label class="chat-field">
+        <span>标识符（留空 = 上传为新记录；填入已有标识符 = 更新该记录与其到期时间）</span>
+        <input id="f-share-id" type="text" placeholder="留空生成新标识符" spellcheck="false" autocomplete="off">
+      </label>
+      <div class="chat-share-result" id="share-result" hidden>
+        <code id="share-id"></code>
+        <button class="chat-ghost-btn" id="btn-copy-id" type="button">复制</button>
+        <p id="share-expires"></p>
+      </div>
+      <div class="chat-share-history" id="share-history"></div>
+      <div class="chat-modal-actions">
+        <button class="chat-ghost-btn" id="btn-share-close" type="button">关闭</button>
+        <button class="chat-primary-btn" id="btn-do-share" type="button">上传</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="chat-modal-backdrop" id="import-modal" hidden>
+    <div class="chat-modal" role="dialog" aria-modal="true" aria-labelledby="import-title">
+      <h2 id="import-title">凭标识符加载云端记录</h2>
+      <p class="chat-modal-note">加载后会生成一份本地副本，可继续对话；云端记录到期后自动删除。</p>
+      <label class="chat-field">
+        <span>标识符（16 位十六进制）</span>
+        <input id="f-import-id" type="text" placeholder="0123456789abcdef" spellcheck="false" autocomplete="off">
+      </label>
+      <p class="chat-form-error" id="import-error" hidden></p>
+      <div class="chat-modal-actions">
+        <button class="chat-ghost-btn" id="btn-import-close" type="button">关闭</button>
+        <button class="chat-primary-btn" id="btn-do-import" type="button">加载</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/chat.js"></script>
+</body>
+</html>

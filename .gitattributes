@@ -1,0 +1,11 @@
+# 默认按文本处理，统一以 LF 存入仓库
+* text=auto
+
+# Windows 脚本保持 CRLF，避免 cmd/vbs 在检出后失效
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.vbs text eol=crlf
+*.ps1 text eol=crlf
+
+# 二进制资源不参与换行符转换
+*.ico binary

@@ -1,0 +1,330 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="auto">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f0ebe1">
+  <meta name="description" content="TokenFlow 媒体记账：把图片、音频、视频与字符产出记在一本独立的账上。">
+  <meta name="robots" content="noindex, nofollow">
+  <link rel="icon" href="/favicon.ico?v=1" sizes="any" type="image/x-icon">
+  <title>媒体记账 · TokenFlow</title>
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("tokenflow-theme");
+        if (saved !== "auto" && saved !== "light" && saved !== "dark") saved = "auto";
+        document.documentElement.setAttribute("data-theme", saved);
+      } catch (error) {
+        document.documentElement.setAttribute("data-theme", "auto");
+      }
+    }());
+  </script>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/media.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到主要内容</a>
+  <div class="page-grain" aria-hidden="true"></div>
+
+  <header class="masthead">
+    <div class="masthead-main">
+      <a class="brand" href="/">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-copy">
+          <span class="wordmark">Token<em>Flow</em><span class="wordmark-dot" aria-hidden="true"></span></span>
+          <span class="brand-kicker">媒体记账</span>
+        </span>
+      </a>
+
+      <div class="live-status is-loading" id="live-status" role="status" aria-live="polite">
+        <span class="live-dot" aria-hidden="true"></span>
+        <span class="live-label" id="live-label">正在连接</span>
+        <span class="live-sep" aria-hidden="true">/</span>
+        <time class="live-time" id="last-sync">等待同步</time>
+      </div>
+
+      <div class="masthead-actions">
+        <button class="icon-button refresh-button" id="refresh-btn" type="button" aria-label="刷新媒体数据" title="刷新媒体数据">
+          <svg class="icon refresh-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M20 12a8 8 0 1 1-2.34-5.66"></path>
+            <path d="M20 4v5h-5"></path>
+          </svg>
+          <span class="button-label">刷新</span>
+        </button>
+
+        <div class="theme-switch" id="theme-switch" role="group" aria-label="主题模式">
+          <button type="button" data-theme-value="auto" aria-pressed="true">跟随系统</button>
+          <button type="button" data-theme-value="light" aria-pressed="false">浅色</button>
+          <button type="button" data-theme-value="dark" aria-pressed="false">深色</button>
+        </div>
+      </div>
+    </div>
+
+  </header>
+
+  <div class="connection-banner" id="connection-banner" role="status" hidden>
+    <span class="banner-mark" aria-hidden="true">!</span>
+    <p id="banner-message">实时连接中断，当前显示上次同步的数据。</p>
+    <button class="text-button" id="banner-retry" type="button">立即重试</button>
+  </div>
+
+  <main id="main" class="page-shell">
+    <section class="overview-section" aria-labelledby="media-title">
+      <div class="section-head">
+        <div class="section-title">
+          <p class="kicker"><span>媒体</span> 记账 / 图片 · 音频 · 视频 · 字符</p>
+          <h1 id="media-title">每一张图，都记在<em>账上</em>。</h1>
+          <p class="section-deck">媒体产出与 Token 分开记账：24 小时明细滚动归零，每日账本与累计数字长期保留。</p>
+        </div>
+        <p class="window-stamp" id="window-range">正在对齐本地时间…</p>
+      </div>
+
+      <div class="metrics-grid" id="media-grid" aria-busy="true">
+        <article class="metric-card is-skeleton-card" aria-hidden="true"><div class="skeleton skeleton-label"></div><div class="skeleton skeleton-metric"></div><div class="skeleton skeleton-line short"></div></article>
+        <article class="metric-card is-skeleton-card" aria-hidden="true"><div class="skeleton skeleton-label"></div><div class="skeleton skeleton-metric"></div><div class="skeleton skeleton-line short"></div></article>
+        <article class="metric-card is-skeleton-card" aria-hidden="true"><div class="skeleton skeleton-label"></div><div class="skeleton skeleton-metric"></div><div class="skeleton skeleton-line short"></div></article>
+        <article class="metric-card is-skeleton-card" aria-hidden="true"><div class="skeleton skeleton-label"></div><div class="skeleton skeleton-metric"></div><div class="skeleton skeleton-line short"></div></article>
+        <article class="metric-card is-skeleton-card" aria-hidden="true"><div class="skeleton skeleton-label"></div><div class="skeleton skeleton-metric"></div><div class="skeleton skeleton-line short"></div></article>
+      </div>
+      <p class="sr-only" id="media-status" role="status">正在读取媒体用量</p>
+
+      <div class="cumulative-strip" id="cumulative-strip" role="group" aria-busy="true" aria-label="累计媒体账本">
+        <div class="cumulative-title">
+          <span class="em-dash" aria-hidden="true"></span>
+          <div>
+            <p class="micro-label">累计媒体账本</p>
+            <p class="cumulative-caption">不受 24 小时清理影响</p>
+          </div>
+        </div>
+        <div class="cumulative-items" id="cumulative-items" aria-hidden="true">
+          <div class="cumulative-item"><span class="skeleton skeleton-label"></span><span class="skeleton skeleton-line medium"></span></div>
+          <div class="cumulative-item"><span class="skeleton skeleton-label"></span><span class="skeleton skeleton-line medium"></span></div>
+          <div class="cumulative-item"><span class="skeleton skeleton-label"></span><span class="skeleton skeleton-line medium"></span></div>
+          <div class="cumulative-item"><span class="skeleton skeleton-label"></span><span class="skeleton skeleton-line medium"></span></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel chart-panel" aria-labelledby="chart-title">
+      <header class="panel-head chart-head">
+        <div class="panel-title">
+          <p class="kicker"><span>02</span> 节律 / 按小时</p>
+          <h2 id="chart-title">24 小时媒体节律</h2>
+          <p class="panel-desc">柱高是该小时的媒体请求数，悬停查看图片、音频、视频与字符构成。</p>
+        </div>
+        <div class="chart-legend" role="group" aria-label="图表图例">
+          <span class="legend-item"><i class="swatch swatch-media" aria-hidden="true"></i>媒体请求</span>
+          <span class="legend-item"><i class="line-key" aria-hidden="true"></i>全部请求（提示框内对照）</span>
+        </div>
+      </header>
+      <div class="chart-stage" id="chart-stage" aria-busy="true">
+        <div class="chart-skeleton" aria-hidden="true">
+          <div class="chart-skeleton-y"></div>
+          <div class="chart-skeleton-bars">
+            <span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span>
+            <span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span>
+            <span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span>
+          </div>
+        </div>
+      </div>
+      <footer class="chart-foot">
+        <span>悬停、轻触或聚焦柱形查看精确数值。</span>
+      </footer>
+    </section>
+
+    <div class="split-grid">
+      <section class="panel providers-panel" aria-labelledby="providers-title">
+        <header class="panel-head">
+          <div class="panel-title">
+            <p class="kicker"><span>03</span> 来源 / 媒体提供商</p>
+            <h2 id="providers-title">媒体来源分布</h2>
+            <p class="panel-desc">按媒体请求数排序，仅统计带媒体产出的调用。</p>
+          </div>
+          <span class="panel-count" id="providers-count">—</span>
+        </header>
+        <div class="providers-body" id="providers-body" aria-busy="true">
+          <div class="provider-skeleton" aria-hidden="true">
+            <div class="skeleton skeleton-line medium"></div><div class="skeleton skeleton-bar"></div>
+            <div class="skeleton skeleton-line medium"></div><div class="skeleton skeleton-bar"></div>
+            <div class="skeleton skeleton-line medium"></div><div class="skeleton skeleton-bar"></div>
+          </div>
+        </div>
+        <div class="panel-pagination" id="providers-pagination" hidden></div>
+      </section>
+
+      <section class="panel" aria-labelledby="daily-title">
+        <header class="panel-head">
+          <div class="panel-title">
+            <p class="kicker"><span>04</span> 日账 / 每日汇总</p>
+            <h2 id="daily-title">每日媒体账本</h2>
+            <p class="panel-desc">来自长期归档的按日汇总，最近 30 天，新账在上。</p>
+          </div>
+          <span class="panel-count" id="daily-count">—</span>
+        </header>
+        <div class="table-shell ledger-scroll" id="daily-shell" aria-busy="true">
+          <table class="requests-table ledger-table" id="daily-table">
+            <caption class="sr-only">最近 30 天的每日媒体汇总，来自长期归档</caption>
+            <colgroup>
+              <col class="col-day">
+              <col class="col-count">
+              <col class="col-count">
+              <col class="col-count">
+              <col class="col-count">
+              <col class="col-count">
+            </colgroup>
+            <thead>
+              <tr>
+                <th scope="col">日期</th>
+                <th scope="col" class="numeric" title="当日返回的图片张数">图片</th>
+                <th scope="col" class="numeric" title="当日返回的音频时长">音频</th>
+                <th scope="col" class="numeric" title="当日返回的视频时长">视频</th>
+                <th scope="col" class="numeric" title="当日返回的字符数">字符</th>
+                <th scope="col" class="numeric" title="当日的全部代理请求数">请求</th>
+              </tr>
+            </thead>
+            <tbody id="daily-body">
+              <tr class="table-skeleton-row"><td colspan="6"><span class="skeleton skeleton-table-line"></span></td></tr>
+              <tr class="table-skeleton-row"><td colspan="6"><span class="skeleton skeleton-table-line"></span></td></tr>
+              <tr class="table-skeleton-row"><td colspan="6"><span class="skeleton skeleton-table-line"></span></td></tr>
+              <tr class="table-skeleton-row"><td colspan="6"><span class="skeleton skeleton-table-line"></span></td></tr>
+              <tr class="table-skeleton-row"><td colspan="6"><span class="skeleton skeleton-table-line"></span></td></tr>
+            </tbody>
+          </table>
+          <div class="table-state" id="daily-state" hidden></div>
+        </div>
+        <footer class="table-foot">
+          <div class="table-notes">
+            <p class="privacy-note">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                <rect x="5" y="10" width="14" height="10" rx="1.5"></rect>
+                <path d="M8 10V7a4 4 0 0 1 8 0v3"></path>
+              </svg>
+              日账写入自 daily_stats，长期保留；媒体内容本身从不落盘。
+            </p>
+          </div>
+        </footer>
+      </section>
+    </div>
+
+    <section class="panel requests-panel" aria-labelledby="records-title">
+      <header class="panel-head requests-head">
+        <div class="panel-title">
+          <p class="kicker"><span>05</span> 明细 / 24 小时媒体请求</p>
+          <h2 id="records-title">媒体请求明细</h2>
+          <p class="panel-desc" id="records-summary">正在读取媒体明细…</p>
+        </div>
+      </header>
+
+      <div class="table-shell" id="records-shell" aria-busy="true">
+        <table class="requests-table media-table" id="records-table">
+          <caption class="sr-only">最近 24 小时带媒体产出的请求明细</caption>
+          <colgroup>
+            <col class="col-time">
+            <col class="col-provider">
+            <col class="col-endpoint">
+            <col class="col-media">
+            <col class="col-number">
+            <col class="col-number">
+            <col class="col-status">
+          </colgroup>
+          <thead>
+            <tr>
+              <th scope="col">时间</th>
+              <th scope="col">提供商 / 模型</th>
+              <th scope="col">端点</th>
+              <th scope="col">媒体产出</th>
+              <th scope="col" class="numeric" title="输入 Token（若该接口返回了 usage）">输入</th>
+              <th scope="col" class="numeric" title="输出 Token（若该接口返回了 usage）">输出</th>
+              <th scope="col" class="align-end">状态</th>
+            </tr>
+          </thead>
+          <tbody id="records-body">
+            <tr class="table-skeleton-row"><td colspan="7"><span class="skeleton skeleton-table-line"></span></td></tr>
+            <tr class="table-skeleton-row"><td colspan="7"><span class="skeleton skeleton-table-line"></span></td></tr>
+            <tr class="table-skeleton-row"><td colspan="7"><span class="skeleton skeleton-table-line"></span></td></tr>
+            <tr class="table-skeleton-row"><td colspan="7"><span class="skeleton skeleton-table-line"></span></td></tr>
+            <tr class="table-skeleton-row"><td colspan="7"><span class="skeleton skeleton-table-line"></span></td></tr>
+          </tbody>
+        </table>
+        <div class="table-state" id="records-state" hidden></div>
+      </div>
+
+      <footer class="table-foot">
+        <div class="table-notes">
+          <p class="privacy-note">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="5" y="10" width="14" height="10" rx="1.5"></rect>
+              <path d="M8 10V7a4 4 0 0 1 8 0v3"></path>
+            </svg>
+            仅记录张数、时长与字符数等客观计量；图片、音频与视频内容不落盘。
+          </p>
+        </div>
+        <div class="request-pagination" id="records-pagination" hidden></div>
+      </footer>
+    </section>
+
+    <a class="page-jump page-jump-overview" href="/">
+      <span class="page-jump-icon" aria-hidden="true">
+        <svg class="icon" viewBox="0 0 24 24">
+          <path d="M3 16.5 8.5 10l4.5 4L21 5.5"></path>
+          <path d="M15.5 5.5H21V11"></path>
+        </svg>
+      </span>
+      <span class="page-jump-copy">
+        <span class="kicker page-jump-kicker"><span>总览</span> 返回 / Token 与请求</span>
+        <span class="page-jump-title">回到 Token 与请求的总览</span>
+        <span class="page-jump-desc">输入、输出、缓存命中与 24 小时请求日志，在主界面阅读。</span>
+      </span>
+      <span class="page-jump-go" aria-hidden="true">
+        <svg class="icon" viewBox="0 0 24 24">
+          <path d="M19 12H6"></path>
+          <path d="m11 6-6 6 6 6"></path>
+        </svg>
+      </span>
+    </a>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-top">
+      <div class="footer-brand">
+        <span class="brand-mark footer-mark" aria-hidden="true"></span>
+        <div>
+          <p class="footer-wordmark">Token<em>Flow</em></p>
+          <p class="footer-tagline">自持数据 · 实时计量 · 可审计</p>
+        </div>
+      </div>
+
+      <dl class="footer-stats">
+        <div>
+          <dt>版本</dt>
+          <dd id="footer-version">—</dd>
+        </div>
+        <div>
+          <dt>明细保留</dt>
+          <dd id="footer-retention">24 小时</dd>
+        </div>
+        <div>
+          <dt>数据库</dt>
+          <dd id="db-health"><span class="health-dot" aria-hidden="true"></span>正在检查</dd>
+        </div>
+        <div>
+          <dt>运行时间</dt>
+          <dd id="footer-uptime">—</dd>
+        </div>
+      </dl>
+
+    </div>
+
+    <div class="footer-bottom">
+      <p>© 2026 TokenFlow</p>
+    </div>
+  </footer>
+
+  <div class="toast" id="toast" role="status" aria-live="polite" aria-atomic="true" hidden></div>
+
+  <noscript>
+    <div class="noscript-note">TokenFlow 媒体记账需要启用 JavaScript 才能读取用量数据。</div>
+  </noscript>
+</body>
+</html>

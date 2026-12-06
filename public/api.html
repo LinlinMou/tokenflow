@@ -1,0 +1,433 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="auto">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f0ebe1" id="theme-color-meta">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="description" content="TokenFlow HTTP API 端点参考：概览、请求明细、实时事件与健康检查。">
+  <title>API · 端点参考 · TokenFlow</title>
+  <link rel="icon" href="/favicon.ico?v=1" sizes="any" type="image/x-icon">
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("tokenflow-theme");
+        if (saved !== "auto" && saved !== "light" && saved !== "dark") saved = "auto";
+        document.documentElement.setAttribute("data-theme", saved);
+      } catch (error) {
+        document.documentElement.setAttribute("data-theme", "auto");
+      }
+    }());
+  </script>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到主要内容</a>
+  <div class="page-grain" aria-hidden="true"></div>
+
+  <header class="masthead">
+    <div class="masthead-main">
+      <a class="brand" href="/">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-copy">
+          <span class="wordmark">Token<em>Flow</em><span class="wordmark-dot" aria-hidden="true"></span></span>
+          <span class="brand-kicker">AI API 用量工作台</span>
+        </span>
+      </a>
+
+      <div class="live-status" role="status" aria-label="HTTP API 参考页，共 7 个端点">
+        <span class="live-dot" aria-hidden="true"></span>
+        <span class="live-label">HTTP API</span>
+        <span class="live-sep" aria-hidden="true">/</span>
+        <span class="live-time">7 个端点</span>
+      </div>
+
+      <div class="masthead-actions">
+        <div class="theme-switch" id="theme-switch" role="group" aria-label="主题模式">
+          <button type="button" data-theme-value="auto" aria-pressed="true">跟随系统</button>
+          <button type="button" data-theme-value="light" aria-pressed="false">浅色</button>
+          <button type="button" data-theme-value="dark" aria-pressed="false">深色</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main id="main" class="page-shell">
+    <section class="api-section" aria-labelledby="api-title">
+      <div class="section-head">
+        <div class="section-title">
+          <p class="kicker"><span>API</span> 端点参考 / 8788</p>
+          <h1 id="api-title">面板背后的<em>数据接口</em>。</h1>
+          <p class="section-deck">仪表盘读取的每一个端点、参数与响应结构。全部返回 JSON，缓存策略 no-store，可直接用 curl 或任意 HTTP 客户端调用。</p>
+        </div>
+        <p class="window-stamp">7 个端点 · 除 /api/visit 外只读<br>响应均标记 no-store</p>
+      </div>
+
+      <nav class="api-index" aria-label="端点快速跳转">
+        <a href="#api-health">GET /api/health</a>
+        <a href="#api-config">GET /api/config</a>
+        <a href="#api-overview">GET /api/overview</a>
+        <a href="#api-requests">GET /api/requests</a>
+        <a href="#api-media">GET /api/media</a>
+        <a href="#api-visit">POST /api/visit</a>
+        <a href="#api-events">GET /api/events</a>
+      </nav>
+    </section>
+
+    <section class="panel api-panel" id="api-health" aria-labelledby="api-health-title">
+      <header class="panel-head">
+        <div class="panel-title">
+          <p class="kicker"><span>01</span> GET /api/health</p>
+          <h2 id="api-health-title">健康检查</h2>
+          <p class="panel-desc">确认服务存活，读取版本、运行时长与数据库体积。启动脚本和桌面启动器用它判断是否已在运行。</p>
+        </div>
+        <span class="panel-count">GET</span>
+      </header>
+      <div class="api-body">
+        <p class="api-lede">无需参数。面板页脚的“版本 / 数据库 / 运行时间”即来自这里，每 9 秒轮询一次。</p>
+        <div class="api-cols">
+          <div>
+            <p class="micro-label api-field-label">响应字段</p>
+            <dl class="api-params">
+              <div><dt>ok</dt><dd>固定 <code>true</code>，非 200 即视为不可用。</dd></div>
+              <div><dt>uptime</dt><dd>进程运行秒数。</dd></div>
+              <div><dt>version</dt><dd>来自 package.json 的版本号。</dd></div>
+              <div><dt>dbBytes</dt><dd>SQLite 主文件体积（不含 WAL）。</dd></div>
+              <div><dt>retentionHours</dt><dd>明细保留窗口，固定 24。</dd></div>
+            </dl>
+          </div>
+          <div class="api-sample-wrap">
+            <p class="micro-label api-field-label">响应示例</p>
+            <pre class="api-sample"><code>{
+  "ok": true,
+  "uptime": 4312,
+  "version": "1.3.0",
+  "dbBytes": 380928,
+  "retentionHours": 24
+}</code></pre>
+          </div>
+        </div>
+        <code class="api-curl">curl <span class="js-base">http://localhost:8788</span>/api/health</code>
+      </div>
+    </section>
+
+    <section class="panel api-panel" id="api-config" aria-labelledby="api-config-title">
+      <header class="panel-head">
+        <div class="panel-title">
+          <p class="kicker"><span>02</span> GET /api/config</p>
+          <h2 id="api-config-title">面板配置</h2>
+          <p class="panel-desc">对外暴露的代理地址与保留窗口。代理地址优先取 <code>PROXY_PUBLIC_URL</code>，未设置时按访问主机名与代理端口推断。</p>
+        </div>
+        <span class="panel-count">GET</span>
+      </header>
+      <div class="api-body">
+        <p class="api-lede">面板本身不再展示或复制代理地址；这个端点保留给脚本与其他工具读取。</p>
+        <div class="api-cols">
+          <div>
+            <p class="micro-label api-field-label">响应字段</p>
+            <dl class="api-params">
+              <div><dt>proxyBase</dt><dd>客户端应使用的代理前缀，末尾带斜杠。</dd></div>
+              <div><dt>retentionHours</dt><dd>明细保留窗口，固定 24。</dd></div>
+              <div><dt>version</dt><dd>服务版本号。</dd></div>
+            </dl>
+          </div>
+          <div class="api-sample-wrap">
+            <p class="micro-label api-field-label">响应示例</p>
+            <pre class="api-sample"><code>{
+  "proxyBase": "http://localhost:8787/",
+  "retentionHours": 24,
+  "version": "1.3.0"
+}</code></pre>
+          </div>
+        </div>
+        <code class="api-curl">curl <span class="js-base">http://localhost:8788</span>/api/config</code>
+      </div>
+    </section>
+
+    <section class="panel api-panel" id="api-overview" aria-labelledby="api-overview-title">
+      <header class="panel-head">
+        <div class="panel-title">
+          <p class="kicker"><span>03</span> GET /api/overview</p>
+          <h2 id="api-overview-title">24 小时概览与累计档案</h2>
+          <p class="panel-desc">一次返回顶部卡片、小时图表、提供商与模型榜所需的全部数据，以及来自 lifetime_stats 的长期累计。</p>
+        </div>
+        <span class="panel-count">GET</span>
+      </header>
+      <div class="api-body">
+        <p class="api-lede">无参数。窗口固定为过去 24 小时，<code>hourly</code> 始终返回 24 个按本机整点对齐的桶。</p>
+        <div class="api-cols">
+          <div>
+            <p class="micro-label api-field-label">响应结构</p>
+            <dl class="api-params">
+              <div><dt>summary24h</dt><dd>窗口内计数，Number 类型：请求、错误、输入/输出、缓存、命中率、媒体量、平均与 P95 延迟。</dd></div>
+              <div><dt>totals</dt><dd>长期累计。<strong>整数字段是十进制字符串</strong>，可在超过 <code>Number.MAX_SAFE_INTEGER</code> 后仍精确；仅 <code>cacheRatio</code> 是 0–1 的数字。</dd></div>
+              <div><dt>visits</dt><dd>面板页面访问：<code>last24h</code> 与累计 <code>total</code>，与 API 请求数分开统计。</dd></div>
+              <div><dt>hourly</dt><dd>24 个小时桶，从旧到新。</dd></div>
+              <div><dt>providers / models</dt><dd>按 token 总量排序；消耗为 0 的项不返回。提供商是上游主机名（含非默认端口）。</dd></div>
+            </dl>
+          </div>
+          <div class="api-sample-wrap">
+            <p class="micro-label api-field-label">响应示例（节选）</p>
+            <pre class="api-sample"><code>{
+  "generatedAt": 1760000000000,
+  "window": { "hours": 24, "from": 1759913600000 },
+  "summary24h": {
+    "requests": 42, "errors": 1, "usageRequests": 39,
+    "input": 12000, "output": 3400, "cacheRead": 5000,
+    "total": 15400, "cacheRatio": 0.4167,
+    "images": 12, "audioMs": 84000, "videoMs": 0,
+    "avgLatency": 812, "p95Latency": 2200
+  },
+  "totals": {
+    "requests": "900", "input": "1200000",
+    "output": "300000", "total": "1500000"
+  },
+  "visits": { "last24h": 7, "total": 28 },
+  "hourly": [ { "start": 1759913600000, "requests": 3 } ],
+  "providers": [ { "name": "api.openai.com", "share": 0.62 } ],
+  "models": [ { "name": "gpt-4.1", "total": 1200 } ]
+}</code></pre>
+          </div>
+        </div>
+        <code class="api-curl">curl <span class="js-base">http://localhost:8788</span>/api/overview</code>
+      </div>
+    </section>
+
+    <section class="panel api-panel" id="api-requests" aria-labelledby="api-requests-title">
+      <header class="panel-head">
+        <div class="panel-title">
+          <p class="kicker"><span>04</span> GET /api/requests</p>
+          <h2 id="api-requests-title">请求明细</h2>
+          <p class="panel-desc">24 小时内可计量的请求行，按时间倒序。支持分页、搜索、状态与提供商筛选，以及增量游标。</p>
+        </div>
+        <span class="panel-count">GET</span>
+      </header>
+      <div class="api-body">
+        <div class="api-cols">
+          <div>
+            <p class="micro-label api-field-label">查询参数</p>
+            <dl class="api-params">
+              <div><dt>limit</dt><dd>每页条数，1–2000，默认 20。</dd></div>
+              <div><dt>offset</dt><dd>偏移量，默认 0。</dd></div>
+              <div><dt>q</dt><dd>搜索提供商、模型、主机、路径，最多 100 字符；不搜索查询串。</dd></div>
+              <div><dt>status</dt><dd><code>all</code> / <code>success</code> / <code>error</code>。</dd></div>
+              <div><dt>provider</dt><dd>提供商名称，或 <code>all</code>。</dd></div>
+              <div><dt>sinceId</dt><dd>只返回 id 大于该值的行，用于增量拉取；不改变 <code>total</code>。</dd></div>
+            </dl>
+            <p class="micro-label api-field-label">行可见性</p>
+            <p class="api-note">错误行始终返回；成功行需有 token 或媒体产出。成功的零产出调用计入 <code>summary24h</code>，但不出现在明细里。<code>usageNote</code> 表示上游未返回可识别 usage，不是 HTTP 错误。</p>
+          </div>
+          <div class="api-sample-wrap">
+            <p class="micro-label api-field-label">响应示例</p>
+            <pre class="api-sample"><code>{
+  "items": [ {
+    "id": 123, "ts": 1760000000000,
+    "provider": "api.openai.com", "model": "gpt-4.1",
+    "method": "POST", "path": "/v1/chat/completions",
+    "status": 200, "stream": true,
+    "input": 820, "output": 90, "cacheRead": 700,
+    "total": 910, "cacheRatio": 0.8537,
+    "latencyMs": 950, "ttfbMs": 220,
+    "usageFound": true, "usageNote": null, "error": null
+  } ],
+  "total": 1, "limit": 20, "offset": 0,
+  "sinceId": 0, "maxId": 123, "hasMore": false
+}</code></pre>
+          </div>
+        </div>
+        <code class="api-curl">curl "<span class="js-base">http://localhost:8788</span>/api/requests?limit=10&status=error&q=openai"</code>
+        <code class="api-curl">curl "<span class="js-base">http://localhost:8788</span>/api/requests?sinceId=1024"</code>
+      </div>
+    </section>
+
+    <section class="panel api-panel" id="api-visit" aria-labelledby="api-visit-title">
+      <header class="panel-head">
+        <div class="panel-title">
+          <p class="kicker"><span>05</span> POST /api/visit</p>
+          <h2 id="api-visit-title">记录一次面板访问</h2>
+          <p class="panel-desc">页面打开时由前端调用，写入 web_visits 表。这是唯一有副作用的端点，与 API 请求数分开统计。</p>
+        </div>
+        <span class="panel-count is-post">POST</span>
+      </header>
+      <div class="api-body">
+        <p class="api-lede">无请求体要求。<code>sec-fetch-site: cross-site</code> 的调用会被拒绝（403），避免第三方页面刷访问量。</p>
+        <div class="api-cols">
+          <div>
+            <p class="micro-label api-field-label">响应字段</p>
+            <dl class="api-params">
+              <div><dt>last24h</dt><dd>过去 24 小时访问次数。</dd></div>
+              <div><dt>total</dt><dd>累计访问次数，长期保留。</dd></div>
+            </dl>
+          </div>
+          <div class="api-sample-wrap">
+            <p class="micro-label api-field-label">响应示例</p>
+            <pre class="api-sample"><code>{ "last24h": 8, "total": 29 }</code></pre>
+          </div>
+        </div>
+        <code class="api-curl">curl -X POST <span class="js-base">http://localhost:8788</span>/api/visit</code>
+      </div>
+    </section>
+
+    <section class="panel api-panel" id="api-events" aria-labelledby="api-events-title">
+      <header class="panel-head">
+        <div class="panel-title">
+          <p class="kicker"><span>06</span> GET /api/events</p>
+          <h2 id="api-events-title">实时事件</h2>
+          <p class="panel-desc">保持连接的 Server-Sent Events。收到事件后重新拉取对应端点即可，事件本身不携带数据。</p>
+        </div>
+        <span class="panel-count is-sse">SSE</span>
+      </header>
+      <div class="api-body">
+        <div class="api-cols">
+          <div>
+            <p class="micro-label api-field-label">事件类型</p>
+            <dl class="api-params">
+              <div><dt>kind: "usage"</dt><dd>有新请求入库，刷新概览与明细。</dd></div>
+              <div><dt>kind: "visit"</dt><dd>有新的面板访问，刷新访问计数。</dd></div>
+              <div><dt>心跳</dt><dd>每 25 秒一条注释行，防止中间设备断开空闲连接。</dd></div>
+            </dl>
+            <p class="api-note">断开后浏览器 EventSource 会自动重连；自带连接的面板在重连前会临时退回 9 秒轮询。</p>
+          </div>
+          <div class="api-sample-wrap">
+            <p class="micro-label api-field-label">数据流示例</p>
+            <pre class="api-sample"><code>retry: 10000
+
+event: update
+data: {"kind":"usage","at":1760000000000}
+
+: heartbeat
+
+event: update
+data: {"kind":"visit","at":1760000030000}</code></pre>
+          </div>
+        </div>
+        <code class="api-curl">curl -N <span class="js-base">http://localhost:8788</span>/api/events</code>
+      </div>
+    </section>
+
+    <section class="panel api-panel" id="api-media" aria-labelledby="api-media-title">
+      <header class="panel-head">
+        <div class="panel-title">
+          <p class="kicker"><span>07</span> GET /api/media</p>
+          <h2 id="api-media-title">媒体记账</h2>
+          <p class="panel-desc">媒体账本页（/media）的数据源：24 小时媒体汇总、按小时节律、来源分布、每日归档账本与媒体请求明细，一次返回。</p>
+        </div>
+        <span class="panel-count">GET</span>
+      </header>
+      <div class="api-body">
+        <div class="api-cols">
+          <div>
+            <p class="micro-label api-field-label">查询参数</p>
+            <dl class="api-params">
+              <div><dt>limit</dt><dd>媒体明细每页条数，1–2000，默认 200。</dd></div>
+              <div><dt>offset</dt><dd>明细偏移量，默认 0。</dd></div>
+            </dl>
+            <p class="micro-label api-field-label">响应结构</p>
+            <dl class="api-params">
+              <div><dt>summary24h</dt><dd>窗口内媒体计数：<code>mediaRequests</code>（带媒体产出的请求数）、images、audioMs、videoMs、characters，以及 input/output Token 供对照。刻意不含错误计数——那是全部代理请求的口径，见 <code>/api/overview</code>。</dd></div>
+              <div><dt>totals</dt><dd>长期累计媒体量，<strong>十进制字符串</strong>，不受 24 小时清理影响。</dd></div>
+              <div><dt>hourly</dt><dd>24 个小时桶，含全部请求数与媒体产出构成。</dd></div>
+              <div><dt>providers</dt><dd>按媒体请求数排序的来源分布，仅返回有媒体产出的提供商。</dd></div>
+              <div><dt>daily</dt><dd>来自 daily_stats 的按日账本，最近 30 天，新账在上，整数为字符串。</dd></div>
+              <div><dt>records</dt><dd>24 小时内带媒体产出的请求明细，仅含 <code>image_count / audio_ms / video_ms / characters</code> 任一非零的行。</dd></div>
+            </dl>
+          </div>
+          <div class="api-sample-wrap">
+            <p class="micro-label api-field-label">响应示例（节选）</p>
+            <pre class="api-sample"><code>{
+  "generatedAt": 1760000000000,
+  "window": { "hours": 24, "from": 1759913600000 },
+  "summary24h": {
+    "requests": 42, "mediaRequests": 6,
+    "images": 12, "audioMs": 84000,
+    "videoMs": 0, "characters": 3200
+  },
+  "totals": {
+    "images": "230", "audioMs": "960000",
+    "videoMs": "0", "characters": "12000"
+  },
+  "hourly": [ { "start": 1759913600000, "mediaRequests": 2 } ],
+  "providers": [ { "name": "api.openai.com", "mediaRequests": 6 } ],
+  "daily": [ { "day": "2026-01-05", "images": "12" } ],
+  "records": { "items": [ /* … */ ], "total": 6 }
+}</code></pre>
+          </div>
+        </div>
+        <code class="api-curl">curl "<span class="js-base">http://localhost:8788</span>/api/media?limit=50"</code>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-bottom">
+      <p>© 2026 TokenFlow</p>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      var KEY = "tokenflow-theme";
+      var root = document.documentElement;
+      var buttons = Array.prototype.slice.call(document.querySelectorAll("#theme-switch button"));
+      var meta = document.getElementById("theme-color-meta");
+      var systemDark = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+
+      function normalized(value) {
+        return value === "light" || value === "dark" ? value : "auto";
+      }
+
+      function effective(theme) {
+        if (theme === "dark") return "dark";
+        if (theme === "light") return "light";
+        return systemDark && systemDark.matches ? "dark" : "light";
+      }
+
+      function paint(theme) {
+        root.setAttribute("data-theme", theme);
+        buttons.forEach(function (button) {
+          button.setAttribute("aria-pressed", button.getAttribute("data-theme-value") === theme ? "true" : "false");
+        });
+        if (meta) meta.setAttribute("content", effective(theme) === "dark" ? "#10110d" : "#f0ebe1");
+      }
+
+      var saved = "auto";
+      try {
+        saved = normalized(localStorage.getItem(KEY));
+      } catch (error) {
+        saved = "auto";
+      }
+      paint(saved);
+
+      buttons.forEach(function (button) {
+        button.addEventListener("click", function () {
+          var next = normalized(button.getAttribute("data-theme-value"));
+          try { localStorage.setItem(KEY, next); } catch (error) { /* ignore */ }
+          paint(next);
+        });
+      });
+
+      if (systemDark) {
+        var onChange = function () {
+          if (normalized(root.getAttribute("data-theme")) === "auto") paint("auto");
+        };
+        if (systemDark.addEventListener) systemDark.addEventListener("change", onChange);
+        else if (systemDark.addListener) systemDark.addListener(onChange);
+      }
+
+      /* 示例地址跟随当前访问的主机与端口，换端口或从局域网打开时依然正确。 */
+      var base = "";
+      try {
+        base = window.location.origin || "";
+      } catch (error) {
+        base = "";
+      }
+      if (base && /^https?:/.test(base)) {
+        Array.prototype.forEach.call(document.querySelectorAll(".js-base"), function (node) {
+          node.textContent = base;
+        });
+      }
+    }());
+  </script>
+</body>
+</html>

@@ -102,6 +102,15 @@ TokenFlow 自身不发送遥测，不访问任何外部服务；面板 HTML/CSS/
 
 ## Windows 快速开始
 
+### 获取代码
+
+```bat
+git clone https://github.com/LinlinMou/tokenflow.git
+cd tokenflow
+```
+
+没有 git 时，也可以在仓库页面点击 **Code → Download ZIP** 下载后解压。项目没有任何第三方依赖，无需联网安装。
+
 ### 前置条件
 
 - Windows 10/11。

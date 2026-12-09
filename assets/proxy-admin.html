@@ -57,7 +57,7 @@
     section { margin-top: 28px; padding-top: 24px; border-top: 1px solid var(--line); }
     label { display: block; font-weight: 600; font-size: 13px; }
     label > span { display: block; margin-bottom: 7px; }
-    input[type="text"] {
+    input[type="text"], input[type="number"] {
       width: 100%;
       padding: 10px 12px;
       border: 1px solid var(--line);
@@ -66,7 +66,7 @@
       color: var(--text);
       font: inherit;
     }
-    input[type="text"]:focus-visible, button:focus-visible {
+    input[type="text"]:focus-visible, input[type="number"]:focus-visible, button:focus-visible {
       outline: 2px solid var(--accent);
       outline-offset: 2px;
     }
@@ -116,6 +116,13 @@
       cursor: pointer;
     }
     .check input { margin-top: 4px; accent-color: var(--accent); }
+    .retry-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+      margin-top: 16px;
+    }
+    .retry-grid input:disabled { opacity: .55; cursor: not-allowed; }
     .actions {
       display: flex;
       gap: 14px;
@@ -131,6 +138,7 @@
       main { margin-top: 18px; padding: 22px 18px; }
       .headers-head { display: none; }
       .header-row { grid-template-columns: 1fr; padding: 12px; border: 1px solid var(--line); border-radius: 12px; }
+      .retry-grid { grid-template-columns: 1fr; }
     }
   </style>
 </head>
@@ -169,6 +177,31 @@
         </label>
       </div>
       <p class="hint">OpenAI 的流式 usage 由请求体字段控制，不是请求头；此开关会被代理自动注入。若网关要求特定请求头才返回 usage，请在上方请求头覆盖里添加。</p>
+    </section>
+
+    <section aria-labelledby="retry-title">
+      <h2 id="retry-title">错误自动重试</h2>
+      <div class="checks">
+        <label class="check">
+          <input id="retry-enabled" type="checkbox" checked>
+          <span>上游出现临时错误时自动重试（408/425/429/5xx；401/403/400 等确定性错误不重试）</span>
+        </label>
+      </div>
+      <div class="retry-grid">
+        <label>
+          <span>最多重试次数</span>
+          <input id="retry-max" type="number" min="0" max="10" step="1" value="5" autocomplete="off">
+        </label>
+        <label>
+          <span>总重试预算（秒）</span>
+          <input id="retry-total" type="number" min="5" max="3600" step="1" value="300" autocomplete="off">
+        </label>
+        <label>
+          <span>单次尝试超时（秒）</span>
+          <input id="retry-attempt" type="number" min="5" max="600" step="1" value="60" autocomplete="off">
+        </label>
+      </div>
+      <p class="hint">最多重试次数是首次失败之后的追加重试次数。单次超时只覆盖“连接 + 等待响应头”，流式正文仍由空闲看门狗保护；超过 MAX_BODY_BYTES 的流式上传请求体无法重放，不重试。</p>
     </section>
 
     <div class="actions">
@@ -219,13 +252,46 @@
         list.appendChild(row);
       }
 
+      function numberOr(value, fallback) {
+        return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+      }
+
+      function msToSeconds(value, fallback) {
+        const ms = numberOr(value, NaN);
+        return Number.isFinite(ms) ? Math.round(ms / 1000) : fallback;
+      }
+
+      function syncRetryDisabled() {
+        const disabled = !$('retry-enabled').checked;
+        for (const id of ['retry-max', 'retry-total', 'retry-attempt']) {
+          $(id).disabled = disabled;
+        }
+      }
+
       function render(config) {
         $('ua').value = config.userAgent || '';
         $('include-usage').checked = config.includeUsage !== false;
         $('strip-usage').checked = config.stripInjectedUsage !== false;
+        $('retry-enabled').checked = config.retryEnabled !== false;
+        $('retry-max').value = Math.round(numberOr(config.retryMaxRetries, 5));
+        $('retry-total').value = msToSeconds(config.retryTotalTimeoutMs, 300);
+        $('retry-attempt').value = msToSeconds(config.retryAttemptTimeoutMs, 60);
+        syncRetryDisabled();
         list.textContent = '';
         const rows = Array.isArray(config.headerOverrides) ? config.headerOverrides : [];
         for (const entry of rows) headerRow(entry);
+      }
+
+      function readNumberOf(id, fallback) {
+        const raw = $(id).value.trim();
+        const number = raw === '' ? NaN : Number(raw);
+        return Number.isFinite(number) ? Math.round(number) : fallback;
+      }
+
+      function readSecondsAsMs(id, fallbackSeconds) {
+        const raw = $(id).value.trim();
+        const seconds = raw === '' ? NaN : Number(raw);
+        return Number.isFinite(seconds) ? Math.round(seconds * 1000) : fallbackSeconds * 1000;
       }
 
       function readForm() {
@@ -241,6 +307,10 @@
           headerOverrides: rows,
           includeUsage: $('include-usage').checked,
           stripInjectedUsage: $('strip-usage').checked,
+          retryEnabled: $('retry-enabled').checked,
+          retryMaxRetries: readNumberOf('retry-max', 5),
+          retryTotalTimeoutMs: readSecondsAsMs('retry-total', 300),
+          retryAttemptTimeoutMs: readSecondsAsMs('retry-attempt', 60),
         };
       }
 
@@ -275,6 +345,8 @@
 
       $('add-header').addEventListener('click', () => headerRow(null));
       $('save').addEventListener('click', save);
+      $('retry-enabled').addEventListener('change', syncRetryDisabled);
+      syncRetryDisabled();
       load();
     })();
   </script>

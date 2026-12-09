@@ -5,6 +5,8 @@
  * rejects non-loopback peers explicitly, so it deliberately has no password.
  */
 
+import { RETRY_DEFAULTS, normalizeRetrySettings } from './retry.js';
+
 const META_KEY = 'proxy_admin_config_v1';
 const MAX_HEADER_ROWS = 32;
 const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
@@ -35,6 +37,12 @@ export const DEFAULT_ADMIN_CONFIG = Object.freeze({
   headerOverrides: [],
   includeUsage: true,
   stripInjectedUsage: true,
+  // Upstream retry policy (see retry.js): 5 retries after the first attempt,
+  // 300s of total retry budget, 60s per attempt (headers only).
+  retryEnabled: RETRY_DEFAULTS.enabled,
+  retryMaxRetries: RETRY_DEFAULTS.maxRetries,
+  retryTotalTimeoutMs: RETRY_DEFAULTS.totalTimeoutMs,
+  retryAttemptTimeoutMs: RETRY_DEFAULTS.attemptTimeoutMs,
 });
 
 function cleanHeaderValue(value) {
@@ -76,6 +84,7 @@ export function normalizeAdminConfig(input) {
     headerOverrides,
     includeUsage: source.includeUsage !== false,
     stripInjectedUsage: source.stripInjectedUsage !== false,
+    ...normalizeRetrySettings(source),
   };
 }
 

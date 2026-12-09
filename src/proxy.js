@@ -11,6 +11,14 @@ import {
   isLoopbackRequest,
 } from './admin-config.js';
 import { createMediaAccumulator } from './media.js';
+import {
+  backoffDelayMs,
+  isRetriableNetworkError,
+  isRetriableStatus,
+  resolveRetryPolicy,
+  retryAfterDelayMs,
+  sleep,
+} from './retry.js';
 import { createUsageAccumulator } from './usage.js';
 import { clientIp, json, sanitizeText, text } from './util.js';
 
@@ -976,6 +984,14 @@ function preflight(req, res, allowedOrigin) {
 
 const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308]);
 
+async function cancelBody(body) {
+  try {
+    await body?.cancel();
+  } catch {
+    // The socket is already gone; nothing left to release.
+  }
+}
+
 async function fetchFollowingSafeRedirects(startUrl, options, config, ownAddresses, rejectSelfTarget) {
   let current = startUrl;
   let method = options.method;
@@ -1199,40 +1215,152 @@ export function createProxyHandler({
     };
     res.on('close', onClientClose);
 
-    let upstream;
-    try {
-      const outgoingBody = bodyStream
-        ? Readable.toWeb(bodyStream)
-        : (req.method === 'GET' || req.method === 'HEAD' ? undefined : body);
-      const fetched = await fetchFollowingSafeRedirects(target, {
-        method: req.method,
-        // Streaming bodies are forwarded chunked: the client's declared
-        // Content-Length cannot be trusted (a lying length makes undici throw
-        // and turns a large upload into a 502), so we never re-send it.
-        headers: relayingHeaders(req, null, ip, settings),
-        body: outgoingBody,
-        duplex: bodyStream ? 'half' : undefined,
-        signal: controller.signal,
-      }, config, ownAddresses, rejectSelfTarget);
-      upstream = fetched.response;
-    } catch (error) {
+    const retryPolicy = resolveRetryPolicy(settings);
+    // A body that was streamed through (large upload) is already consumed and
+    // cannot be replayed, so such a request gets exactly one attempt.
+    const replayable = !bodyStream;
+    // The retry window starts with the first upstream attempt, not with the
+    // request arrival: time spent reading the client body is not a retry.
+    const retryDeadline = Date.now() + retryPolicy.totalTimeoutMs;
+    const outgoingBody = bodyStream
+      ? Readable.toWeb(bodyStream)
+      : (req.method === 'GET' || req.method === 'HEAD' ? undefined : body);
+
+    let upstream = null;
+    let retries = 0;
+    let attempts = 0;
+    let lastError = null;
+    let lastTimedOut = false;
+    let budgetExhausted = false;
+
+    for (;;) {
+      attempts += 1;
+      // Each attempt gets its own controller so a timeout aborts this fetch
+      // only. The request-wide controller still aborts every attempt when the
+      // client disconnects or the overall PROXY_TIMEOUT_MS fires.
+      const attemptController = new AbortController();
+      const abortAttempt = () => attemptController.abort(controller.signal.reason);
+      if (controller.signal.aborted) abortAttempt();
+      else controller.signal.addEventListener('abort', abortAttempt, { once: true });
+
+      // The per-attempt budget is capped by whatever is left of the retry
+      // window, and it only covers connection + response headers: the body of
+      // an accepted response keeps streaming under the idle watchdog.
+      const remainingMs = Math.max(1, retryDeadline - Date.now());
+      const attemptTimeoutMs = Math.max(1, Math.min(retryPolicy.attemptTimeoutMs, remainingMs));
+      let attemptTimedOut = false;
+      const attemptTimer = setTimeout(() => {
+        attemptTimedOut = true;
+        attemptController.abort('attempt_timeout');
+      }, attemptTimeoutMs);
+      attemptTimer.unref?.();
+
+      let retryDelay = null;
+      try {
+        const fetched = await fetchFollowingSafeRedirects(target, {
+          method: req.method,
+          // Streaming bodies are forwarded chunked: the client's declared
+          // Content-Length cannot be trusted (a lying length makes undici throw
+          // and turns a large upload into a 502), so we never re-send it.
+          headers: relayingHeaders(req, null, ip, settings),
+          body: outgoingBody,
+          duplex: bodyStream ? 'half' : undefined,
+          signal: attemptController.signal,
+        }, config, ownAddresses, rejectSelfTarget);
+        upstream = fetched.response;
+        lastError = null;
+        lastTimedOut = false;
+
+        if (retryPolicy.enabled && !clientClosed && !controller.signal.aborted
+          && isRetriableStatus(upstream.status)) {
+          const waitBudget = Math.max(0, retryDeadline - Date.now());
+          // A provider hint wins over our own backoff, but both must fit inside
+          // what is left of the retry window.
+          const delay = retryAfterDelayMs(upstream.headers.get('retry-after'))
+            ?? backoffDelayMs(retries);
+          if (retries < retryPolicy.maxRetries && replayable && delay < waitBudget) {
+            retryDelay = delay;
+          }
+        }
+        if (retryDelay != null) {
+          const retriedStatus = upstream.status;
+          // Fire-and-forget: cancel() can wait on a body the provider never
+          // finishes, and the retry must not inherit that wait.
+          void cancelBody(upstream.body);
+          upstream = null;
+          retries += 1;
+          console.warn(
+            `[proxy] ${req.method} ${target.host}${target.pathname} · 上游 ${retriedStatus} · `
+            + `第 ${retries}/${retryPolicy.maxRetries} 次重试（${retryDelay}ms 后）`,
+          );
+        }
+      } catch (error) {
+        lastError = error;
+        lastTimedOut = attemptTimedOut;
+        // A timed-out attempt is the textbook transient failure; other aborts
+        // (client gone, overall timeout) are filtered by `controller.signal`.
+        const retriableFailure = attemptTimedOut
+          || (!(error instanceof ProxyUrlError)
+            && isRetriableNetworkError(error, { method: req.method }));
+        if (retryPolicy.enabled && !clientClosed && !controller.signal.aborted
+          && retries < retryPolicy.maxRetries
+          && replayable
+          && retriableFailure) {
+          const waitBudget = Math.max(0, retryDeadline - Date.now());
+          const delay = backoffDelayMs(retries);
+          if (delay < waitBudget) retryDelay = delay;
+        }
+        if (retryDelay != null) {
+          retries += 1;
+          const reason = attemptTimedOut
+            ? '单次尝试超时'
+            : `上游连接失败（${safeErrorCode(error)}）`;
+          console.warn(
+            `[proxy] ${req.method} ${target.host}${target.pathname} · `
+            + `${reason} · 第 ${retries}/${retryPolicy.maxRetries} 次重试（${retryDelay}ms 后）`,
+          );
+        }
+      } finally {
+        clearTimeout(attemptTimer);
+        // The abort->attempt link is deliberately NOT removed here: an accepted
+        // response keeps streaming under the request-wide controller, so the
+        // client-close and stream-idle aborts must still reach the fetch body.
+      }
+
+      if (retryDelay == null) break;
+      if (!(await sleep(retryDelay, controller.signal))) break;
+      if (clientClosed || controller.signal.aborted) break;
+      if (retryDeadline - Date.now() <= 0) {
+        // Between-attempt budget exhaustion: the previous retriable response
+        // was already discarded, so report the timeout instead of firing a
+        // zero-length attempt at an upstream that keeps failing.
+        budgetExhausted = true;
+        break;
+      }
+    }
+
+    if (!upstream) {
       clearTimeout(timeout);
       res.off('close', onClientClose);
-      const timedOut = controller.signal.reason === 'upstream_timeout';
+      const timedOut = lastTimedOut || budgetExhausted
+        || controller.signal.reason === 'upstream_timeout';
       const status = clientClosed
         ? 499
-        : error instanceof ProxyUrlError
-          ? error.status
+        : lastError instanceof ProxyUrlError
+          ? lastError.status
           : timedOut
             ? 504
             : 502;
+      const retryNote = retries > 0 ? `，已重试 ${retries} 次（共 ${attempts} 次尝试）` : '';
       const message = clientClosed
         ? '客户端已断开'
-        : error instanceof ProxyUrlError
-          ? error.message
-          : timedOut
-            ? '上游请求超时'
-            : `无法连接上游（${safeErrorCode(error)}）`;
+        : lastError instanceof ProxyUrlError
+          ? `${lastError.message}${retryNote}`
+          : budgetExhausted
+            ? `上游持续失败，重试预算已用尽${retryNote}`
+            : timedOut
+              ? `上游请求超时${retryNote}`
+              : `无法连接上游（${safeErrorCode(lastError)}）${retryNote}`;
       const record = {
         ts: started,
         provider,

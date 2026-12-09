@@ -41,7 +41,7 @@ function parseDashAuth(raw) {
 }
 
 export const config = {
-  version: packageInfo.version || '1.3.0',
+  version: packageInfo.version || '1.4.0',
   // The proxy stays local by default (it can carry API keys). The dashboard binds
   // all interfaces as requested so it can be opened from a phone on the LAN.
   proxyHost: process.env.PROXY_HOST || '127.0.0.1',

@@ -629,7 +629,29 @@ TokenFlow **不会因为识别不到 usage 而拒绝或改写请求**。上游�
 
 - **请求头覆盖**：可覆盖 `User-Agent`，或添加任意上游请求头；值为空表示删除该头。`host`、`content-length`、`connection`、`transfer-encoding`、`cookie`、`accept-encoding` 与 `x-tokenflow-*` 由代理控制，不允许覆盖。网关如果要求专用用量请求头，直接在这里添加即可。
 - **用量捕获**：默认对 OpenAI 兼容的流式 `/chat/completions` 请求自动补上请求体字段 `stream_options.include_usage`（这是 OpenAI 的请求体字段，不是请求头）。如果客户端自己没要求 usage，代理仍会解析这个额外事件写入账本，但**不会把 usage-only SSE 事件回传给客户端**；客户端显式要求 `include_usage: true` 时则原样保留。
+- **错误自动重试**：上游出现临时错误时会自动重试，默认首次失败后再试 5 次；重试范围、预算与退避见下。
 - 配置保存在 SQLite `meta` 表，保存后立即生效，无需重启。
+
+### 错误自动重试
+
+管理页的“错误自动重试”区可以整体关闭重试，或调整三个参数（页面按秒填写，配置接口按毫秒读写）：
+
+| 字段 | 范围 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `retryEnabled` | 开 / 关 | 开 | 是否启用自动重试。 |
+| `retryMaxRetries` | 0–10 | `5` | 首次失败后的追加次数，最多共 6 次尝试。 |
+| `retryTotalTimeoutMs` | 5000–3600000 | `300000`（300 秒） | 总重试预算，从首次尝试开始计，包含所有等待时间。 |
+| `retryAttemptTimeoutMs` | 5000–600000 | `60000`（60 秒） | 单次尝试超时，只覆盖连接与等待响应头；流式正文继续受 `STREAM_IDLE_TIMEOUT_MS` 空闲看门狗约束。 |
+
+这些配置随其余管理配置保存在 SQLite `meta` 表，保存即生效，无需重启；**没有环境变量入口**，只能在本页配置。
+
+重试规则：
+
+- **只重试临时错误**：HTTP 408、425、429 与 500–599（501 除外）；401/403/400/404/422 等确定性错误立即原样返回，不重试。
+- **网络层错误**：连接被拒绝、域名解析失败、连接超时、TLS 握手失败时，请求肯定还没到上游，任何方法都会重试；已建立连接后由底层报告的中断（`ECONNRESET`、socket 提前关闭）只重试幂等方法（GET/HEAD/OPTIONS/PUT/DELETE/TRACE），避免 POST 生成请求被重复计费。**单次尝试超时对所有方法都会重试**：60 秒内没拿到响应头说明上游大概率卡住了，这也是“单次超时 60s”对慢 POST 仍然可用的前提；如果上游恰好在超时后仍完成了那次生成，存在重复计费的可能，可调大单次超时或关闭重试规避。
+- **退避**：从 500ms 起指数增长，上限 8s，±25% 抖动；上游返回 `Retry-After`（秒或 HTTP 日期）时按其等待，上限 30 秒，且不能超出剩余预算。
+- **预算或次数用尽**：最后一次若拿到上游错误响应就原样转发；若一直是网络错误则返回 502（超时返回 504），错误信息里带“已重试 N 次”。
+- **可重放才重试**：只有可重放的缓冲请求体会重试；超过 `MAX_BODY_BYTES` 的流式上传体只发一次。客户端断开立即停止重试；已经向客户端写出响应头的请求不再重试。
 
 ---
 
@@ -647,14 +669,14 @@ TokenFlow 在启动时读取项目根目录的 `.env`（通过 Node 内置的 `p
 | `DEFAULT_UPSTREAM` | 空 | 默认上游 BaseURL。客户端只写 `/v1/...` 时使用，例如 `https://api.openai.com`；末尾斜杠会自动去掉。 |
 | `DB_PATH` | `data/tokenflow.db` | SQLite 路径。相对路径基于项目根目录；目录不存在会自动创建。 |
 | `RETENTION_HOURS` | `24`（固定） | **不是环境变量**。明细保留时间硬编码为 24 小时；设置该变量不会生效。 |
-| `PROXY_TIMEOUT_MS` | `600000` | 上游请求总超时，默认 10 分钟；允许 5000–3600000 毫秒。超时返回 504。 |
+| `PROXY_TIMEOUT_MS` | `600000` | 上游请求总超时，默认 10 分钟；允许 5000–3600000 毫秒。超时返回 504。重试的单次尝试超时由 8787 管理页控制，默认 60 秒；本变量仍是整个请求（含流式转发）的总上限。 |
 | `MAX_BODY_BYTES` | `8388608`（8 MiB） | **请求体缓冲阈值**。小于该值时缓冲并解析 `model`/`stream`；更大的上传（音频、视频、multipart）边读边转发。允许 65536–536870912。 |
 | `MAX_CAPTURE_BYTES` | `33554432`（32 MiB） | 响应捕获上限，用于解析 JSON usage。超过后继续原样转发，但不再累积解析。允许 65536–134217728。 |
 | `CHAT_MAX_BYTES` | `262144`（256 KiB） | 聊天页云端记录单条上限。允许 1024–8388608。 |
 | `CHAT_ROW_CAP` | `10000` | `chat_records` 表行数上限，超出按创建时间淘汰最旧。允许 100–1000000。 |
 | `CHAT_RELAY_PER_MIN` | `60` | 兼容保留：`/api/chat/relay` 端点每客户端每分钟预算（聊天页已改为浏览器直连，不再使用该端点）。允许 1–600。 |
 
-数值变量超出范围会被夹到边界；无法解析时使用默认值。
+数值变量超出范围会被夹到边界；无法解析时使用默认值。上游自动重试的开关与参数不在上表：它们只通过 8787 本机管理页配置，随管理配置保存在 SQLite `meta` 表。
 
 示例 `.env`：
 
@@ -928,7 +950,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\uninstall-autostar
     { "name": "gpt-4.1", "provider": "api.openai.com", "requests": 8,
       "input": 1000, "output": 200, "cacheRead": 400, "total": 1200 }
   ],
-  "health": { "uptime": 120, "dbBytes": 28672, "retentionHours": 24, "version": "1.3.0" }
+  "health": { "uptime": 120, "dbBytes": 28672, "retentionHours": 24, "version": "1.4.0" }
 }
 ```
 
@@ -984,7 +1006,7 @@ curl http://localhost:8788/api/config
 代理服务自身还有几个本机端点：
 
 - `GET http://localhost:8787/health` 或 `/healthz`：返回 `{ ok, service: "tokenflow-proxy", version }`。
-- `GET http://localhost:8787/`：本机管理页（请求头覆盖、UA 覆盖、用量捕获开关）。
+- `GET http://localhost:8787/`：本机管理页（请求头覆盖、UA 覆盖、用量捕获开关、错误自动重试）。
 - `GET|PUT http://localhost:8787/__tokenflow/admin/config`：管理页使用的 JSON 配置接口。
 - 管理页及其接口只接受本机回环 peer、回环 `Host` 和同源请求；带 `x-tokenflow-upstream` / `x-tokenflow-target` 的请求仍走普通代理。
 
@@ -1055,6 +1077,10 @@ TokenFlow 不注入密钥。检查：
 5. 某些 SDK 在浏览器环境会拒绝直接使用密钥；这属于 SDK 行为，不是代理问题。
 
 代理会完整转发上游错误响应体，状态码保持上游值；记录里同时保留错误摘要。
+
+### 上游 5xx / 429
+
+上游偶发的 5xx / 429 会被自动重试，面板明细里记录的是**最终**状态，不是每一次中间失败；重试过程会在日志里留下告警行。重试范围、次数、预算与退避见 [8787 本机管理页](#8787-本机管理页) 的“错误自动重试”一节。预算或次数用尽后，最后一次的错误响应会原样转发；若一直是网络错误则返回 502（超时 504）。401/403/400/404/422 等确定性错误不重试。
 
 ### 面板有请求，但没有 usage
 
@@ -1138,6 +1164,7 @@ Get-Content .\data\tokenflow.log -Tail 50 -Encoding UTF8
 │  ├─ server.js          # 启动两个 HTTP 服务、保留策略、优雅关闭
 │  ├─ config.js          # 环境变量与默认值
 │  ├─ proxy.js           # URL 前缀解析、转发、响应 usage 捕获
+│  ├─ retry.js           # 上游错误分类、退避与重试预算
 │  ├─ usage.js           # 各厂商 token 字段归一化
 │  ├─ media.js           # 图片/音频/视频/字符计数
 │  ├─ decimal.js         # 十进制字符串竖式加法与比率
@@ -1177,6 +1204,7 @@ Get-Content .\data\tokenflow.log -Tail 50 -Encoding UTF8
 ├─ start.cmd             # 前台启动，检查 Node 版本
 ├─ start-hidden.vbs      # 无窗口启动，日志写入 data\
 ├─ stop.cmd              # 停止本项目的 8787/8788 监听进程
+├─ restart.cmd           # 一键重启 8787/8788；纯 ASCII，避免 cmd 中文乱码
 ├─ package.json
 ├─ LICENSE               # MIT 许可证
 ├─ .gitignore            # 忽略 data\、.env、日志
@@ -1185,6 +1213,8 @@ Get-Content .\data\tokenflow.log -Tail 50 -Encoding UTF8
 ```
 
 `package.json` 只定义 `start`、`dev`、`test` 脚本和 Node 版本要求，没有运行时依赖。
+
+`restart.cmd` 用于一键重启 8787/8788；脚本刻意保持纯 ASCII 编码，避免 cmd 的代码页把中文渲染成乱码、导致执行失败。
 
 ```bat
 npm start        # 等价于 node src/server.js

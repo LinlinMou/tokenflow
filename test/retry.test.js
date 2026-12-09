@@ -15,7 +15,7 @@ test('transient statuses are retriable, deterministic ones are not', () => {
   for (const status of [408, 425, 429, 500, 502, 503, 504, 520, 599]) {
     assert.equal(isRetriableStatus(status), true, `status ${status} should retry`);
   }
-  for (const status of [200, 204, 301, 304, 400, 401, 403, 404, 409, 422, 501, 600, 0]) {
+  for (const status of [200, 204, 301, 304, 400, 401, 403, 404, 409, 422, 499, 501, 600, 0]) {
     assert.equal(isRetriableStatus(status), false, `status ${status} should not retry`);
   }
   assert.equal(isRetriableStatus(undefined), false);

@@ -41,6 +41,10 @@ const RETRIABLE_STATUSES = new Set([408, 425, 429]);
 export function isRetriableStatus(status) {
   const code = Number(status);
   if (!Number.isInteger(code)) return false;
+  // 499 is the proxy's own "client went away" marker, and a provider that
+  // literally answers 499 means the same thing: there is no point replaying a
+  // request nobody is waiting for.
+  if (code === 499) return false;
   if (RETRIABLE_STATUSES.has(code)) return true;
   return code >= 500 && code <= 599 && code !== 501;
 }

@@ -301,6 +301,39 @@ test('stops retrying when the total budget runs out', async (t) => {
   assert.ok(elapsed < 4000, 'the retry window, not the backoff series, must end the loop');
 });
 
+test('an upstream 499 is forwarded without retrying', async (t) => {
+  const { base, mock } = await fixture(t, {
+    script: [{ status: 499, body: { error: 'client closed' } }, { status: 200, body: { ok: true } }],
+  });
+  const response = await fetch(proxyUrl(base, mock, '/v1/chat/completions'), {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ model: 'm' }),
+  });
+  assert.equal(response.status, 499);
+  assert.equal(mock.hits.length, 1, 'a 499 must never be replayed');
+});
+
+test('a client disconnect during the retry wait stops the loop', async (t) => {
+  const { base, mock } = await fixture(t, {
+    script: [{ status: 503, body: { error: 'busy' } }, { status: 200, body: { ok: true } }],
+  });
+  const controller = new AbortController();
+  const pending = fetch(proxyUrl(base, mock, '/v1/chat/completions'), {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ model: 'm' }),
+    signal: controller.signal,
+  }).catch(() => null);
+
+  await waitFor(() => mock.hits.length === 1);
+  controller.abort();
+  await pending;
+  // The first 503 scheduled a ~0.5s retry; aborting the client must cancel it.
+  await new Promise((resolve) => setTimeout(resolve, 900));
+  assert.equal(mock.hits.length, 1, 'a disconnected client must not be retried');
+});
+
 test('retries a refused connection and reports the retry count', async (t) => {
   const probe = createServer((_req, res) => res.end());
   await new Promise((resolve) => probe.listen(0, '127.0.0.1', resolve));

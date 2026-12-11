@@ -13,6 +13,20 @@ const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const MAX_HEADER_VALUE = 2048;
 const MAX_USER_AGENT = 512;
 
+// Held streaming mode: answer streaming requests with 200 + heartbeats before
+// the upstream responds. The heartbeat keeps idle connection timers warm while
+// a slow model is thinking; 3s is frequent enough for any sane client.
+const HOLD_HEARTBEAT_MIN_MS = 1_000;
+const HOLD_HEARTBEAT_MAX_MS = 60_000;
+const HOLD_HEARTBEAT_DEFAULT_MS = 3_000;
+
+function clampHeartbeatMs(value) {
+  if (value === null || value === undefined || value === '') return HOLD_HEARTBEAT_DEFAULT_MS;
+  const number = Number(value);
+  if (!Number.isFinite(number)) return HOLD_HEARTBEAT_DEFAULT_MS;
+  return Math.min(HOLD_HEARTBEAT_MAX_MS, Math.max(HOLD_HEARTBEAT_MIN_MS, Math.round(number)));
+}
+
 // Transport/framing headers must stay under the proxy's control. Cookie and
 // accept-encoding are managed by the relay too (cookies are never forwarded,
 // and identity responses keep usage parsing reliable).
@@ -43,6 +57,10 @@ export const DEFAULT_ADMIN_CONFIG = Object.freeze({
   retryMaxRetries: RETRY_DEFAULTS.maxRetries,
   retryTotalTimeoutMs: RETRY_DEFAULTS.totalTimeoutMs,
   retryAttemptTimeoutMs: RETRY_DEFAULTS.attemptTimeoutMs,
+  // Held streaming mode (see proxy.js): 200 + SSE immediately, then keep-alive
+  // comment frames while waiting for the upstream's first token.
+  holdEnabled: true,
+  holdHeartbeatMs: HOLD_HEARTBEAT_DEFAULT_MS,
 });
 
 function cleanHeaderValue(value) {
@@ -84,6 +102,8 @@ export function normalizeAdminConfig(input) {
     headerOverrides,
     includeUsage: source.includeUsage !== false,
     stripInjectedUsage: source.stripInjectedUsage !== false,
+    holdEnabled: source.holdEnabled !== false,
+    holdHeartbeatMs: clampHeartbeatMs(source.holdHeartbeatMs),
     ...normalizeRetrySettings(source),
   };
 }

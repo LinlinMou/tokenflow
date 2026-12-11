@@ -123,6 +123,13 @@
       margin-top: 16px;
     }
     .retry-grid input:disabled { opacity: .55; cursor: not-allowed; }
+    .hold-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 220px);
+      gap: 14px;
+      margin-top: 16px;
+    }
+    .hold-grid input:disabled { opacity: .55; cursor: not-allowed; }
     .actions {
       display: flex;
       gap: 14px;
@@ -204,6 +211,23 @@
       <p class="hint">最多重试次数是首次失败之后的追加重试次数。单次超时只覆盖“连接 + 等待响应头”，流式正文仍由空闲看门狗保护；超过 MAX_BODY_BYTES 的流式上传请求体无法重放，不重试。</p>
     </section>
 
+    <section aria-labelledby="hold-title">
+      <h2 id="hold-title">流式保活（提前 200）</h2>
+      <div class="checks">
+        <label class="check">
+          <input id="hold-enabled" type="checkbox" checked>
+          <span>收到流式请求后立即返回 200，并在等待上游首字（TTFT）期间发送心跳保活</span>
+        </label>
+      </div>
+      <div class="hold-grid">
+        <label>
+          <span>心跳间隔（秒）</span>
+          <input id="hold-heartbeat" type="number" min="1" max="60" step="1" value="3" autocomplete="off">
+        </label>
+      </div>
+      <p class="hint">仅对要求流式响应的请求生效（请求体 <code>stream: true</code> 或 <code>Accept: text/event-stream</code>）。心跳是 SSE 注释帧，内容解析器会忽略；上游首字到达后心跳自动停止。上游报错或超时时，错误会以一条 <code>data: {"error":…}</code> 事件写入同一条流，再发 <code>[DONE]</code> 正常结束——此时 HTTP 状态码已经发出，无法再改。非流式请求仍等待上游后按真实状态码返回。</p>
+    </section>
+
     <div class="actions">
       <button id="save" class="primary" type="button">保存配置</button>
       <span id="status" role="status"></span>
@@ -268,6 +292,10 @@
         }
       }
 
+      function syncHoldDisabled() {
+        $('hold-heartbeat').disabled = !$('hold-enabled').checked;
+      }
+
       function render(config) {
         $('ua').value = config.userAgent || '';
         $('include-usage').checked = config.includeUsage !== false;
@@ -276,7 +304,10 @@
         $('retry-max').value = Math.round(numberOr(config.retryMaxRetries, 5));
         $('retry-total').value = msToSeconds(config.retryTotalTimeoutMs, 300);
         $('retry-attempt').value = msToSeconds(config.retryAttemptTimeoutMs, 60);
+        $('hold-enabled').checked = config.holdEnabled !== false;
+        $('hold-heartbeat').value = msToSeconds(config.holdHeartbeatMs, 3);
         syncRetryDisabled();
+        syncHoldDisabled();
         list.textContent = '';
         const rows = Array.isArray(config.headerOverrides) ? config.headerOverrides : [];
         for (const entry of rows) headerRow(entry);
@@ -311,6 +342,8 @@
           retryMaxRetries: readNumberOf('retry-max', 5),
           retryTotalTimeoutMs: readSecondsAsMs('retry-total', 300),
           retryAttemptTimeoutMs: readSecondsAsMs('retry-attempt', 60),
+          holdEnabled: $('hold-enabled').checked,
+          holdHeartbeatMs: readSecondsAsMs('hold-heartbeat', 3),
         };
       }
 
@@ -346,7 +379,9 @@
       $('add-header').addEventListener('click', () => headerRow(null));
       $('save').addEventListener('click', save);
       $('retry-enabled').addEventListener('change', syncRetryDisabled);
+      $('hold-enabled').addEventListener('change', syncHoldDisabled);
       syncRetryDisabled();
+      syncHoldDisabled();
       load();
     })();
   </script>

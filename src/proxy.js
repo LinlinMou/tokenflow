@@ -517,6 +517,29 @@ export function requestHintsFromPrefix(buffer, contentType = '') {
   return result;
 }
 
+/**
+ * Byte-level `"stream": true` scan over a whole buffered body.
+ *
+ * OpenAI-compatible clients put `stream` *after* the messages array, so on a
+ * large context (DSH routinely sends hundreds of kilobytes) the flag falls
+ * outside the 256 KiB prefix used for model sniffing. Held-stream mode and
+ * usage injection depend on knowing this, so scan the full buffer instead of
+ * paying for a JSON.parse of a multi-megabyte body.
+ */
+function hasStreamFlag(buffer) {
+  if (!buffer?.length) return false;
+  const marker = Buffer.from('"stream"');
+  let index = buffer.indexOf(marker);
+  while (index >= 0) {
+    const tail = buffer
+      .subarray(index + marker.length, index + marker.length + 12)
+      .toString('latin1');
+    if (/^\s*:\s*true/.test(tail)) return true;
+    index = buffer.indexOf(marker, index + marker.length);
+  }
+  return false;
+}
+
 async function readRequestBody(req, bufferLimit, timeoutMs = 0) {
   const declared = Number.parseInt(String(req.headers['content-length'] || ''), 10);
   const sniffLimit = Number.isFinite(declared) && declared > bufferLimit
@@ -992,6 +1015,96 @@ async function cancelBody(body) {
   }
 }
 
+// ---- Held streaming mode -------------------------------------------------
+// A downstream client that gives up when response headers take too long (DSH
+// allows 15s) would fail every slow upstream. For streaming requests the proxy
+// therefore answers 200 + SSE *before* contacting the upstream, keeps the
+// connection warm with SSE comment frames, and only then forwards the real
+// stream. Comments are ignored by every SSE parser, so they cannot be mistaken
+// for content.
+const HELD_KEEPALIVE_FRAME = Buffer.from(': tokenflow keep-alive\n\n');
+const HELD_DONE_FRAME = Buffer.from('data: [DONE]\n\n');
+const HELD_HEARTBEAT_DEFAULT_MS = 3_000;
+const HELD_ERROR_BODY_LIMIT = 64 * 1024;
+const HELD_ERROR_BODY_WAIT_MS = 5_000;
+
+function heldHeartbeatInterval(settings) {
+  const value = Number(settings?.holdHeartbeatMs);
+  return Number.isFinite(value) ? Math.max(50, Math.round(value)) : HELD_HEARTBEAT_DEFAULT_MS;
+}
+
+function heldHeaders(allowedOrigin, requestId) {
+  const headers = {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache, no-transform',
+    'x-accel-buffering': 'no',
+    'x-content-type-options': 'nosniff',
+    'referrer-policy': 'no-referrer',
+    'content-security-policy': "sandbox; default-src 'none'; frame-ancestors 'none'",
+    'x-tokenflow-request-id': requestId,
+  };
+  if (allowedOrigin) {
+    headers['access-control-allow-origin'] = allowedOrigin;
+    headers['access-control-expose-headers'] = 'x-request-id, x-tokenflow-request-id, x-ratelimit-limit-requests, x-ratelimit-remaining-requests';
+    headers.vary = 'Origin';
+  }
+  return headers;
+}
+
+/**
+ * The Open-Style error frame used when the 200 was already sent and the failure
+ * can only travel inside the stream: one data event carrying the error object,
+ * then [DONE] so a client ends cleanly instead of waiting for more bytes.
+ */
+function heldErrorFrame({ status, message, code, requestId }) {
+  const payload = {
+    error: {
+      message,
+      type: 'tokenflow_proxy_error',
+      code,
+      status,
+      request_id: requestId,
+    },
+  };
+  return Buffer.from(`data: ${JSON.stringify(payload)}\n\ndata: [DONE]\n\n`);
+}
+
+/** Pull a human-readable message out of an upstream error/JSON body. */
+function heldErrorMessage(raw, fallback) {
+  const text = String(raw ?? '').trim();
+  if (!text) return fallback;
+  try {
+    const value = JSON.parse(text);
+    const message = value?.error?.message ?? value?.message ?? value?.error;
+    if (typeof message === 'string' && message.trim()) return sanitizeText(message.trim(), 250);
+    if (value?.error && typeof value.error === 'object') {
+      const nested = value.error.message ?? value.error.detail;
+      if (typeof nested === 'string' && nested.trim()) return sanitizeText(nested.trim(), 250);
+    }
+  } catch {
+    // Not JSON: the raw text is the message.
+  }
+  return sanitizeText(text, 250);
+}
+
+/** Read at most `limit` bytes as UTF-8; a truncated body is still useful. */
+async function readBoundedText(stream, limit = HELD_ERROR_BODY_LIMIT) {
+  if (!stream) return '';
+  const chunks = [];
+  let size = 0;
+  try {
+    for await (const raw of stream) {
+      const chunk = raw instanceof Uint8Array ? raw : Buffer.from(raw);
+      if (size + chunk.length > limit) break;
+      chunks.push(chunk);
+      size += chunk.length;
+    }
+  } catch {
+    // Whatever arrived before the socket died is enough for an error message.
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
 async function fetchFollowingSafeRedirects(startUrl, options, config, ownAddresses, rejectSelfTarget) {
   let current = startUrl;
   let method = options.method;
@@ -1178,6 +1291,12 @@ export function createProxyHandler({
           ? requestHintsFromPrefix(body, contentType)
           : requestBodyInfo(body, contentType, req.headers['content-encoding']))
       : requestHintsFromPrefix(bodyPreview, contentType);
+    // A large uncompressed body is only sniffed from its prefix above, and the
+    // `stream` flag usually sits after the messages array. Scan the full buffer
+    // so held mode (and usage injection) still recognises the request.
+    if (!bodyInfo.stream && body && !req.headers['content-encoding'] && hasStreamFlag(body)) {
+      bodyInfo = { ...bodyInfo, stream: true };
+    }
     // Ask OpenAI-compatible streaming endpoints for a usage tail when the
     // client did not request one; the response filter below decides whether
     // that synthetic tail is visible to the client.
@@ -1214,6 +1333,40 @@ export function createProxyHandler({
       }
     };
     res.on('close', onClientClose);
+
+    // ---- Held streaming mode ---------------------------------------------
+    // Write 200 + SSE headers before the upstream is contacted so a downstream
+    // queue/header timeout (DSH: 15s) can never fire while the model thinks.
+    // Heartbeats are comment frames: valid SSE, invisible to content parsers.
+    const held = settings.holdEnabled !== false
+      && Boolean(streamHint)
+      && req.method !== 'HEAD';
+    const heartbeatIntervalMs = heldHeartbeatInterval(settings);
+    let heartbeatTimer = null;
+    const stopHeartbeat = () => {
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+    };
+    const writeHeartbeat = () => {
+      if (res.destroyed || res.writableEnded) {
+        stopHeartbeat();
+        return;
+      }
+      try {
+        res.write(HELD_KEEPALIVE_FRAME);
+      } catch {
+        stopHeartbeat();
+      }
+    };
+    if (held) {
+      res.writeHead(200, heldHeaders(allowedOrigin, requestId));
+      res.flushHeaders?.();
+      writeHeartbeat();
+      heartbeatTimer = setInterval(writeHeartbeat, heartbeatIntervalMs);
+      heartbeatTimer.unref?.();
+    }
 
     const retryPolicy = resolveRetryPolicy(settings);
     // A body that was streamed through (large upload) is already consumed and
@@ -1340,6 +1493,7 @@ export function createProxyHandler({
     }
 
     if (!upstream) {
+      stopHeartbeat();
       clearTimeout(timeout);
       res.off('close', onClientClose);
       const timedOut = lastTimedOut || budgetExhausted
@@ -1374,13 +1528,66 @@ export function createProxyHandler({
         latencyMs: Date.now() - started,
         ttfbMs: null,
         bytesOut: 0,
+        usageNote: held ? '已提前返回 200，错误以流内事件下发' : null,
         error: sanitizeText(message, 250),
         clientIp: ip,
         userAgent: req.headers['user-agent'],
         requestId,
       };
       persist(store, record, onRecord);
-      if (!clientClosed) respondError(res, status, message);
+      if (!clientClosed) {
+        if (held) {
+          const code = budgetExhausted || timedOut
+            ? 'upstream_timeout'
+            : (lastError instanceof ProxyUrlError ? 'proxy_target_rejected' : 'upstream_unreachable');
+          res.end(heldErrorFrame({ status, message, code, requestId }));
+        } else {
+          respondError(res, status, message);
+        }
+      }
+      return;
+    }
+
+    if (held && upstream.status >= 400) {
+      // The 200 is already on the wire, so the upstream's error can only travel
+      // inside the stream. Drain (a bounded part of) the error body first so the
+      // client sees the provider's own message instead of a generic one.
+      stopHeartbeat();
+      const ttfbMs = Date.now() - started;
+      const drainTimer = setTimeout(() => { void cancelBody(upstream.body); }, HELD_ERROR_BODY_WAIT_MS);
+      const rawError = await readBoundedText(upstream.body);
+      clearTimeout(drainTimer);
+      clearTimeout(timeout);
+      res.off('close', onClientClose);
+      const message = heldErrorMessage(rawError, `上游返回 ${upstream.status}`);
+      const record = {
+        ts: started,
+        provider,
+        model: requestModel,
+        method: req.method,
+        host: target.host,
+        path: target.pathname,
+        status: upstream.status,
+        stream: true,
+        ...emptyUsage(),
+        latencyMs: Date.now() - started,
+        ttfbMs,
+        bytesOut: 0,
+        usageNote: '已提前返回 200，上游错误以流内事件下发',
+        error: sanitizeText(message, 250),
+        clientIp: ip,
+        userAgent: req.headers['user-agent'],
+        requestId,
+      };
+      persist(store, record, onRecord);
+      if (!clientClosed && !res.destroyed && !res.writableEnded) {
+        res.end(heldErrorFrame({
+          status: upstream.status,
+          message,
+          code: 'upstream_error',
+          requestId,
+        }));
+      }
       return;
     }
 
@@ -1405,10 +1612,33 @@ export function createProxyHandler({
     let streamTimedOut = false;
     let model = requestModel;
 
-    res.writeHead(upstream.status, responseHeaders(upstream, req, requestId, isStream, allowedOrigin));
-    res.flushHeaders?.();
+    if (!held) {
+      res.writeHead(upstream.status, responseHeaders(upstream, req, requestId, isStream, allowedOrigin));
+      res.flushHeaders?.();
+    }
 
-    if (upstream.body && req.method !== 'HEAD') {
+    if (held && !SSE_TYPE.test(responseType)) {
+      // The client is already reading SSE, so a rare non-streaming upstream
+      // answer is bridged into one data event instead of raw JSON bytes.
+      stopHeartbeat();
+      const drainTimer = setTimeout(() => { void cancelBody(upstream.body); }, HELD_ERROR_BODY_WAIT_MS * 4);
+      const bodyText = await readBoundedText(
+        upstream.body,
+        Math.min(config.maxCaptureBytes, 4 * 1024 * 1024),
+      );
+      clearTimeout(drainTimer);
+      if (bodyText) parser.feed(Buffer.from(bodyText, 'utf8'), responseType);
+      if (!clientClosed && !res.destroyed && !res.writableEnded) {
+        if (bodyText) {
+          const frame = Buffer.from(`data: ${bodyText}\n\n`);
+          bytesOut += frame.length;
+          res.write(frame);
+        }
+        bytesOut += HELD_DONE_FRAME.length;
+        res.write(HELD_DONE_FRAME);
+        res.end();
+      }
+    } else if (upstream.body && req.method !== 'HEAD') {
       // Output-stall watchdog: "activity" is a byte actually handed to the
       // client, so it fires whether the upstream stops sending or the consumer
       // stops reading. Without it a stalled-but-open client parked the loop in
@@ -1443,7 +1673,13 @@ export function createProxyHandler({
       };
 
       try {
+        let firstChunk = true;
         for await (const rawChunk of upstream.body) {
+          if (firstChunk) {
+            // Real bytes are flowing now; the hold heartbeat has done its job.
+            firstChunk = false;
+            stopHeartbeat();
+          }
           // undici hands us a Uint8Array; res.write and the parser both accept
           // it directly. Copying into a Buffer per chunk was measurable on
           // large media/stream responses.
@@ -1485,7 +1721,22 @@ export function createProxyHandler({
         } else {
           streamError = new Error(`上游响应中断（${safeErrorCode(error)}）`);
         }
-        if (!res.writableEnded && !res.destroyed) res.destroy(error);
+        if (!res.writableEnded && !res.destroyed) {
+          if (held) {
+            // Headers said 200 already, so end the stream with an error event
+            // instead of destroying the connection under the client.
+            stopHeartbeat();
+            const errorStatus = streamTimedOut ? 504 : 502;
+            res.end(heldErrorFrame({
+              status: errorStatus,
+              message: streamError.message,
+              code: streamTimedOut ? 'upstream_timeout' : 'upstream_stream_error',
+              requestId,
+            }));
+          } else {
+            res.destroy(error);
+          }
+        }
       }
 
       clearInterval(idleTimer);
@@ -1493,6 +1744,7 @@ export function createProxyHandler({
       res.end();
     }
 
+    stopHeartbeat();
     clearTimeout(timeout);
     res.off('close', onClientClose);
 
@@ -1523,6 +1775,9 @@ export function createProxyHandler({
       else if (/^video\//i.test(responseType)) usageNote = '二进制视频响应，未返回 usage';
       else if (/^image\//i.test(responseType)) usageNote = '二进制图片响应，未返回 usage';
       else usageNote = '未识别到 usage，已原样转发';
+    }
+    if (held && status >= 400 && !usageNote) {
+      usageNote = '已提前返回 200，错误以流内事件下发';
     }
 
     const record = {

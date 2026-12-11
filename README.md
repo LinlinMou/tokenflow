@@ -653,6 +653,20 @@ TokenFlow **不会因为识别不到 usage 而拒绝或改写请求**。上游�
 - **预算或次数用尽**：最后一次若拿到上游错误响应就原样转发；若一直是网络错误则返回 502（超时返回 504），错误信息里带“已重试 N 次”。
 - **可重放才重试**：只有可重放的缓冲请求体会重试；超过 `MAX_BODY_BYTES` 的流式上传体只发一次。客户端断开立即停止重试；已经向客户端写出响应头的请求不再重试。
 
+### 流式保活（提前 200）
+
+下游客户端如果对“等响应头”有严格超时（例如 DSH 的 15 秒排队限制），打开本开关后，代理收到**流式请求**会立刻返回 `200` 和 `text/event-stream` 响应头，不等待上游；在等待上游首字（TTFT）期间每隔“心跳间隔”发送一条 SSE 注释帧（`: tokenflow keep-alive`）保活，上游首字到达后心跳自动停止，后续字节原样转发。
+
+| 字段 | 范围 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `holdEnabled` | 开 / 关 | 开 | 是否启用流式保活。 |
+| `holdHeartbeatMs` | 1000–60000 | `3000`（3 秒） | 等待首字期间的心跳间隔，页面按秒填写。 |
+
+- 只对 `stream: true`、`Accept: text/event-stream` 或路径含流式标记的请求生效；**非流式请求不受影响**，仍等上游返回后按真实状态码响应。
+- 上游彻底失败（重试次数/预算用尽、连接失败、超时、4xx/5xx）时，HTTP 状态码已经发出，代理改为在同一条流里写一条 `data: {"error":{...}}` 事件，再写 `data: [DONE]` 并正常关闭；明细里仍记录上游真实状态码，并用 `usageNote` 标注“已提前返回 200”。
+- 上游返回非流式 JSON 时，代理会把 JSON 包成一条 `data:` 事件再结束，客户端拿到的仍是合法 SSE。
+- 心跳是 SSE 注释帧，任何合规的 SSE 解析器都会忽略；它只用于保活，不会进入对话内容。
+
 ---
 
 ## 配置项
@@ -950,7 +964,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\uninstall-autostar
     { "name": "gpt-4.1", "provider": "api.openai.com", "requests": 8,
       "input": 1000, "output": 200, "cacheRead": 400, "total": 1200 }
   ],
-  "health": { "uptime": 120, "dbBytes": 28672, "retentionHours": 24, "version": "1.4.0" }
+  "health": { "uptime": 120, "dbBytes": 28672, "retentionHours": 24, "version": "1.5.0" }
 }
 ```
 

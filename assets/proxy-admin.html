@@ -196,19 +196,19 @@
       </div>
       <div class="retry-grid">
         <label>
-          <span>最多重试次数</span>
-          <input id="retry-max" type="number" min="0" max="10" step="1" value="5" autocomplete="off">
+          <span>最多重试次数（-1 = 不限）</span>
+          <input id="retry-max" type="number" min="-1" max="10" step="1" value="5" autocomplete="off">
         </label>
         <label>
-          <span>总重试预算（秒）</span>
-          <input id="retry-total" type="number" min="5" max="3600" step="1" value="300" autocomplete="off">
+          <span>总重试预算（秒，-1 = 不限）</span>
+          <input id="retry-total" type="number" min="-1" max="3600" step="1" value="300" autocomplete="off">
         </label>
         <label>
-          <span>单次尝试超时（秒）</span>
-          <input id="retry-attempt" type="number" min="5" max="600" step="1" value="60" autocomplete="off">
+          <span>单次尝试超时（秒，-1 = 不限）</span>
+          <input id="retry-attempt" type="number" min="-1" max="600" step="1" value="60" autocomplete="off">
         </label>
       </div>
-      <p class="hint">最多重试次数是首次失败之后的追加重试次数。单次超时只覆盖“连接 + 等待响应头”，流式正文仍由空闲看门狗保护；超过 MAX_BODY_BYTES 的流式上传请求体无法重放，不重试。</p>
+      <p class="hint">最多重试次数是首次失败之后的追加重试次数。单次超时只覆盖“连接 + 等待响应头”，流式正文仍由空闲看门狗保护；超过 MAX_BODY_BYTES 的流式上传请求体无法重放，不重试。<br><strong>填 -1 表示该维度不设上限</strong>：次数 -1 = 不限次数，时长 -1 = 不限时长（单次与总时长都可填 -1）。当次数、单次超时、总超时都已放开时，请求不再有任何时间/次数中断，只能靠客户端主动断开（明细记为 499）结束；此时 PROXY_TIMEOUT_MS 也不再生效。</p>
     </section>
 
     <section aria-labelledby="hold-title">
@@ -282,7 +282,8 @@
 
       function msToSeconds(value, fallback) {
         const ms = numberOr(value, NaN);
-        return Number.isFinite(ms) ? Math.round(ms / 1000) : fallback;
+        if (!Number.isFinite(ms)) return fallback;
+        return ms < 0 ? -1 : Math.round(ms / 1000);
       }
 
       function syncRetryDisabled() {
@@ -322,7 +323,8 @@
       function readSecondsAsMs(id, fallbackSeconds) {
         const raw = $(id).value.trim();
         const seconds = raw === '' ? NaN : Number(raw);
-        return Number.isFinite(seconds) ? Math.round(seconds * 1000) : fallbackSeconds * 1000;
+        if (!Number.isFinite(seconds)) return fallbackSeconds * 1000;
+        return seconds < 0 ? -1 : Math.round(seconds * 1000);
       }
 
       function readForm() {

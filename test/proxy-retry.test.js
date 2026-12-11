@@ -42,6 +42,7 @@ async function startScriptedUpstream(script) {
       ? script(index, req, res)
       : script[Math.min(index, script.length - 1)];
     if (step === 'hang') return;
+    if (step.delayMs) await new Promise((resolve) => setTimeout(resolve, step.delayMs));
 
     const payload = Buffer.from(JSON.stringify(step.body ?? {}));
     res.writeHead(step.status ?? 200, {
@@ -332,6 +333,60 @@ test('a client disconnect during the retry wait stops the loop', async (t) => {
   // The first 503 scheduled a ~0.5s retry; aborting the client must cancel it.
   await new Promise((resolve) => setTimeout(resolve, 900));
   assert.equal(mock.hits.length, 1, 'a disconnected client must not be retried');
+});
+
+test('unlimited retries are stopped only by a client disconnect', async (t) => {
+  const { base, mock, records } = await fixture(t, {
+    script: [{ status: 503, body: { error: 'busy' } }],
+    retry: { retryMaxRetries: -1, retryTotalTimeoutMs: -1, retryAttemptTimeoutMs: -1 },
+  });
+  const controller = new AbortController();
+  const pending = fetch(proxyUrl(base, mock, '/v1/chat/completions'), {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ model: 'm' }),
+    signal: controller.signal,
+  }).catch(() => null);
+
+  await waitFor(() => mock.hits.length >= 2, 4000);
+  controller.abort();
+  await pending;
+  const record = await waitFor(() => records[0]);
+  // No count/time cap and no PROXY_TIMEOUT_MS: the 499 is the only ending.
+  assert.equal(record.status, 499);
+  assert.ok(mock.hits.length >= 2);
+});
+
+test('unlimited timeouts outlive PROXY_TIMEOUT_MS', async (t) => {
+  const { base, mock } = await fixture(t, {
+    config: { proxyTimeoutMs: 150 },
+    script: [{ delayMs: 400, status: 200, body: { ok: true } }],
+    retry: { retryMaxRetries: -1, retryTotalTimeoutMs: -1, retryAttemptTimeoutMs: -1 },
+  });
+  const started = Date.now();
+  const response = await fetch(proxyUrl(base, mock, '/v1/chat/completions'), {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ model: 'm' }),
+  });
+  // A 150 ms whole-request cap must not fire when both retry timeouts are -1.
+  assert.equal(response.status, 200);
+  assert.ok(Date.now() - started >= 350, 'the slow upstream answer must be awaited');
+});
+
+test('unlimited retries still respect a finite total budget', async (t) => {
+  const { base, mock } = await fixture(t, {
+    script: [{ status: 503, body: { error: 'busy' } }],
+    retry: { retryMaxRetries: -1, retryTotalTimeoutMs: 1_200 },
+  });
+  const response = await fetch(proxyUrl(base, mock, '/v1/chat/completions'), {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ model: 'm' }),
+  });
+  assert.equal(response.status, 503);
+  assert.ok(mock.hits.length >= 2, 'a finite budget still allows retries');
+  assert.ok(mock.hits.length <= 4, `the budget must end the loop, got ${mock.hits.length}`);
 });
 
 test('retries a refused connection and reports the retry count', async (t) => {

@@ -1318,12 +1318,19 @@ export function createProxyHandler({
     // Provider identity is the upstream base URL host (plus non-default port).
     // Never guess from the model ID.
     const provider = target.host || target.hostname || 'Unknown';
+    const retryPolicy = resolveRetryPolicy(settings);
+    // -1 on both the per-attempt and the total timeout means "no time-based
+    // stop at all": the request then ends only when the client disconnects
+    // (recorded as 499) or the stream fails. The whole-request PROXY_TIMEOUT_MS
+    // is skipped as well — otherwise its default 10-minute cap would silently
+    // end a run that the admin explicitly marked unlimited.
+    const unlimitedTime = !Number.isFinite(retryPolicy.attemptTimeoutMs)
+      && !Number.isFinite(retryPolicy.totalTimeoutMs);
     const controller = new AbortController();
-    const timeout = setTimeout(
-      () => controller.abort('upstream_timeout'),
-      config.proxyTimeoutMs,
-    );
-    timeout.unref?.();
+    const timeout = unlimitedTime
+      ? null
+      : setTimeout(() => controller.abort('upstream_timeout'), config.proxyTimeoutMs);
+    timeout?.unref?.();
 
     let clientClosed = false;
     const onClientClose = () => {
@@ -1368,13 +1375,15 @@ export function createProxyHandler({
       heartbeatTimer.unref?.();
     }
 
-    const retryPolicy = resolveRetryPolicy(settings);
-    // A body that was streamed through (large upload) is already consumed and
-    // cannot be replayed, so such a request gets exactly one attempt.
     const replayable = !bodyStream;
     // The retry window starts with the first upstream attempt, not with the
     // request arrival: time spent reading the client body is not a retry.
-    const retryDeadline = Date.now() + retryPolicy.totalTimeoutMs;
+    // An unlimited total becomes Infinity, so every budget comparison is a
+    // no-op and only the client can end the loop.
+    const retryDeadline = Number.isFinite(retryPolicy.totalTimeoutMs)
+      ? Date.now() + retryPolicy.totalTimeoutMs
+      : Number.POSITIVE_INFINITY;
+    const retryLimitLabel = Number.isFinite(retryPolicy.maxRetries) ? retryPolicy.maxRetries : '∞';
     const outgoingBody = bodyStream
       ? Readable.toWeb(bodyStream)
       : (req.method === 'GET' || req.method === 'HEAD' ? undefined : body);
@@ -1398,15 +1407,20 @@ export function createProxyHandler({
 
       // The per-attempt budget is capped by whatever is left of the retry
       // window, and it only covers connection + response headers: the body of
-      // an accepted response keeps streaming under the idle watchdog.
-      const remainingMs = Math.max(1, retryDeadline - Date.now());
-      const attemptTimeoutMs = Math.max(1, Math.min(retryPolicy.attemptTimeoutMs, remainingMs));
+      // an accepted response keeps streaming under the idle watchdog. With both
+      // timeouts unlimited the cap is Infinity and no timer is armed at all.
+      const remainingMs = Number.isFinite(retryDeadline)
+        ? Math.max(1, retryDeadline - Date.now())
+        : Number.POSITIVE_INFINITY;
+      const attemptTimeoutMs = Math.min(retryPolicy.attemptTimeoutMs, remainingMs);
       let attemptTimedOut = false;
-      const attemptTimer = setTimeout(() => {
-        attemptTimedOut = true;
-        attemptController.abort('attempt_timeout');
-      }, attemptTimeoutMs);
-      attemptTimer.unref?.();
+      const attemptTimer = Number.isFinite(attemptTimeoutMs)
+        ? setTimeout(() => {
+            attemptTimedOut = true;
+            attemptController.abort('attempt_timeout');
+          }, Math.max(1, attemptTimeoutMs))
+        : null;
+      attemptTimer?.unref?.();
 
       let retryDelay = null;
       try {
@@ -1444,7 +1458,7 @@ export function createProxyHandler({
           retries += 1;
           console.warn(
             `[proxy] ${req.method} ${target.host}${target.pathname} · 上游 ${retriedStatus} · `
-            + `第 ${retries}/${retryPolicy.maxRetries} 次重试（${retryDelay}ms 后）`,
+            + `第 ${retries}/${retryLimitLabel} 次重试（${retryDelay}ms 后）`,
           );
         }
       } catch (error) {
@@ -1470,11 +1484,11 @@ export function createProxyHandler({
             : `上游连接失败（${safeErrorCode(error)}）`;
           console.warn(
             `[proxy] ${req.method} ${target.host}${target.pathname} · `
-            + `${reason} · 第 ${retries}/${retryPolicy.maxRetries} 次重试（${retryDelay}ms 后）`,
+            + `${reason} · 第 ${retries}/${retryLimitLabel} 次重试（${retryDelay}ms 后）`,
           );
         }
       } finally {
-        clearTimeout(attemptTimer);
+        if (attemptTimer) clearTimeout(attemptTimer);
         // The abort->attempt link is deliberately NOT removed here: an accepted
         // response keeps streaming under the request-wide controller, so the
         // client-close and stream-idle aborts must still reach the fetch body.

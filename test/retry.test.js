@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   RETRY_DEFAULTS,
+  RETRY_UNLIMITED,
   backoffDelayMs,
   isRetriableNetworkError,
   isRetriableStatus,
@@ -64,8 +65,8 @@ test('stored settings are normalized and clamped to the admin ranges', () => {
   assert.equal(normalizeRetrySettings({ retryEnabled: false }).retryEnabled, false);
   assert.equal(normalizeRetrySettings({ retryEnabled: 'yes' }).retryEnabled, true);
 
-  // Counts are integers: 0..10.
-  assert.equal(normalizeRetrySettings({ retryMaxRetries: -3 }).retryMaxRetries, 0);
+  // Counts are integers: 0..10; a negative value means unlimited (-1).
+  assert.equal(normalizeRetrySettings({ retryMaxRetries: -3 }).retryMaxRetries, RETRY_UNLIMITED);
   assert.equal(normalizeRetrySettings({ retryMaxRetries: 99 }).retryMaxRetries, 10);
   assert.equal(normalizeRetrySettings({ retryMaxRetries: 2.6 }).retryMaxRetries, 3);
 
@@ -79,6 +80,18 @@ test('stored settings are normalized and clamped to the admin ranges', () => {
   const garbage = normalizeRetrySettings({ retryMaxRetries: 'many', retryTotalTimeoutMs: null });
   assert.equal(garbage.retryMaxRetries, 5);
   assert.equal(garbage.retryTotalTimeoutMs, 300_000);
+
+  // A negative value is the documented "unlimited" spelling and is stored as -1.
+  const unlimited = normalizeRetrySettings({
+    retryMaxRetries: -1,
+    retryTotalTimeoutMs: -1,
+    retryAttemptTimeoutMs: -7,
+  });
+  assert.equal(unlimited.retryMaxRetries, RETRY_UNLIMITED);
+  assert.equal(unlimited.retryTotalTimeoutMs, RETRY_UNLIMITED);
+  assert.equal(unlimited.retryAttemptTimeoutMs, RETRY_UNLIMITED);
+  // Zero still means "no retries", not unlimited.
+  assert.equal(normalizeRetrySettings({ retryMaxRetries: 0 }).retryMaxRetries, 0);
 });
 
 test('the request-path policy keeps injected small values (for tests) and defaults', () => {
@@ -99,7 +112,17 @@ test('the request-path policy keeps injected small values (for tests) and defaul
     totalTimeoutMs: 900,
     attemptTimeoutMs: 150,
   });
-  assert.equal(resolveRetryPolicy({ retryMaxRetries: -4 }).maxRetries, 0);
+  assert.equal(resolveRetryPolicy({ retryMaxRetries: -4 }).maxRetries, Number.POSITIVE_INFINITY);
+
+  // -1 (stored unlimited) becomes Infinity for the request path.
+  const unbounded = resolveRetryPolicy({
+    retryMaxRetries: -1,
+    retryTotalTimeoutMs: -1,
+    retryAttemptTimeoutMs: -1,
+  });
+  assert.equal(unbounded.maxRetries, Number.POSITIVE_INFINITY);
+  assert.equal(unbounded.totalTimeoutMs, Number.POSITIVE_INFINITY);
+  assert.equal(unbounded.attemptTimeoutMs, Number.POSITIVE_INFINITY);
 });
 
 test('connection failures before the request is delivered are replayable for POST', () => {

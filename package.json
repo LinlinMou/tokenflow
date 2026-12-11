@@ -1,6 +1,6 @@
 {
   "name": "tokenflow",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "type": "module",
   "description": "Local AI API token flow ledger: reverse proxy + 24h usage dashboard.",
   "license": "MIT",

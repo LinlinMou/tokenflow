@@ -26,6 +26,9 @@ export const RETRY_DEFAULTS = Object.freeze({
   attemptTimeoutMs: 60_000,
 });
 
+/** The admin-page value that means "no limit"; any negative value normalizes to it. */
+export const RETRY_UNLIMITED = -1;
+
 export const RETRY_LIMITS = Object.freeze({
   maxRetries: Object.freeze({ min: 0, max: 10 }),
   totalTimeoutMs: Object.freeze({ min: 5_000, max: 3_600_000 }),
@@ -133,13 +136,16 @@ function clampInt(value, { min, max }, fallback) {
   if (value === null || value === undefined || value === '') return fallback;
   const number = Number(value);
   if (!Number.isFinite(number)) return fallback;
+  // Any negative value is the documented "no limit" spelling (-1): no retry
+  // count cap, no per-attempt timeout, no total retry budget.
+  if (number < 0) return RETRY_UNLIMITED;
   return Math.min(max, Math.max(min, Math.round(number)));
 }
 
 /**
  * Admin-page input -> stored settings. Unknown/garbage values fall back to the
  * defaults rather than failing the save; enums are booleans so only an explicit
- * `false` disables a feature.
+ * `false` disables a feature. A negative count/timeout means "unlimited".
  */
 export function normalizeRetrySettings(source) {
   const input = source && typeof source === 'object' && !Array.isArray(source) ? source : {};
@@ -156,13 +162,16 @@ export function normalizeRetrySettings(source) {
  *
  * Unlike `normalizeRetrySettings` this does not clamp: admin data is already
  * normalized, and the request path only needs sane positive numbers so an
- * injected test policy of a few hundred milliseconds stays usable.
+ * injected test policy of a few hundred milliseconds stays usable. A stored
+ * `-1` (unlimited) becomes `Infinity`, which the retry loop understands natively.
  */
 export function resolveRetryPolicy(settings) {
   const input = settings && typeof settings === 'object' ? settings : {};
   const number = (value, fallback) => {
     const parsed = Number(value);
-    return Number.isFinite(parsed) ? Math.max(0, Math.round(parsed)) : fallback;
+    if (!Number.isFinite(parsed)) return fallback;
+    if (parsed < 0) return Number.POSITIVE_INFINITY;
+    return Math.max(0, Math.round(parsed));
   };
   return {
     enabled: input.retryEnabled !== false,

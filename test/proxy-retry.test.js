@@ -220,6 +220,88 @@ test('retryEnabled = false restores a single attempt', async (t) => {
   assert.equal(mock.hits.length, 1);
 });
 
+test('only statuses listed in the admin rules are retried', async (t) => {
+  const { base, mock } = await fixture(t, {
+    script: [{ status: 503, body: { error: 'busy' } }, { status: 200, body: { ok: true } }],
+    retry: { retryRules: [{ statuses: '429' }] },
+  });
+  const response = await fetch(proxyUrl(base, mock, '/v1/chat/completions'), {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ model: 'm' }),
+  });
+  assert.equal(response.status, 503);
+  assert.equal(mock.hits.length, 1, 'a 503 no longer in the whitelist must not be replayed');
+});
+
+test('a rule can add a 4xx status, override the count and control the delay', async (t) => {
+  const { base, mock } = await fixture(t, {
+    script: [
+      { status: 400, body: { error: { message: 'temporary' } } },
+      { status: 200, body: { ok: true } },
+    ],
+    retry: { retryRules: [{ statuses: '400', maxRetries: 1, delayExpr: '120' }] },
+  });
+  const started = Date.now();
+  const response = await fetch(proxyUrl(base, mock, '/v1/chat/completions'), {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ model: 'm' }),
+  });
+  assert.equal(response.status, 200);
+  assert.equal(mock.hits.length, 2);
+  assert.ok(Date.now() - started >= 100, 'the rule delay expression must be awaited');
+
+  // The per-rule count overrides the fixture's global 3.
+  const limited = await fixture(t, {
+    script: [{ status: 503, body: { error: 'busy' } }],
+    retry: { retryRules: [{ statuses: '503', maxRetries: 1, delayExpr: '10' }] },
+  });
+  const second = await fetch(proxyUrl(limited.base, limited.mock, '/v1/chat/completions'), {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ model: 'm' }),
+  });
+  assert.equal(second.status, 503);
+  assert.equal(limited.mock.hits.length, 2, 'one retry, then the response goes back');
+});
+
+test('a rule max duration ends its retries below the global budget', async (t) => {
+  const { base, mock } = await fixture(t, {
+    script: [{ status: 503, body: { error: 'busy' } }],
+    retry: {
+      retryMaxRetries: -1,
+      retryTotalTimeoutMs: 10_000,
+      retryRules: [{ statuses: '503', maxRetries: -1, maxElapsedMs: 250, delayExpr: '25' }],
+    },
+  });
+  const started = Date.now();
+  const response = await fetch(proxyUrl(base, mock, '/v1/chat/completions'), {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ model: 'm' }),
+  });
+  const elapsed = Date.now() - started;
+  assert.ok([503, 504].includes(response.status), `unexpected final status ${response.status}`);
+  assert.ok(mock.hits.length >= 2, `expected at least one retry, got ${mock.hits.length}`);
+  assert.ok(mock.hits.length <= 30, `the rule duration must cap retries, got ${mock.hits.length}`);
+  assert.ok(elapsed < 2000, `the rule duration must end the loop, took ${elapsed}ms`);
+});
+
+test('499 stays non-retriable even when a rule lists it', async (t) => {
+  const { base, mock } = await fixture(t, {
+    script: [{ status: 499, body: { error: 'client closed' } }, { status: 200, body: { ok: true } }],
+    retry: { retryRules: [{ statuses: '499' }] },
+  });
+  const response = await fetch(proxyUrl(base, mock, '/v1/chat/completions'), {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({ model: 'm' }),
+  });
+  assert.equal(response.status, 499);
+  assert.equal(mock.hits.length, 1, 'a 499 must never be replayed, whatever the rules say');
+});
+
 test('honors a zero Retry-After (immediate retry) and ignores an unaffordable one', async (t) => {
   const { base, mock } = await fixture(t, {
     script: [

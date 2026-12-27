@@ -123,6 +123,27 @@
       margin-top: 16px;
     }
     .retry-grid input:disabled { opacity: .55; cursor: not-allowed; }
+    .retry-rule {
+      margin-top: 14px;
+      padding: 14px;
+      border: 1px solid var(--line);
+      border-radius: 12px;
+    }
+    .retry-rule-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .retry-rule-grid input:disabled { opacity: .55; cursor: not-allowed; }
+    .retry-rule-foot {
+      display: flex;
+      justify-content: flex-end;
+      margin-top: 10px;
+    }
+    #retry-rules:empty { margin-top: 0; }
+    #retry-rules:not(:empty) { margin-top: 16px; }
+    #add-retry-rule { margin-top: 14px; }
+    #add-retry-rule:disabled { opacity: .55; cursor: not-allowed; }
     .hold-grid {
       display: grid;
       grid-template-columns: minmax(0, 220px);
@@ -146,6 +167,7 @@
       .headers-head { display: none; }
       .header-row { grid-template-columns: 1fr; padding: 12px; border: 1px solid var(--line); border-radius: 12px; }
       .retry-grid { grid-template-columns: 1fr; }
+      .retry-rule-grid { grid-template-columns: 1fr; }
     }
   </style>
 </head>
@@ -191,12 +213,12 @@
       <div class="checks">
         <label class="check">
           <input id="retry-enabled" type="checkbox" checked>
-          <span>上游出现临时错误时自动重试（408/425/429/5xx；401/403/400 等确定性错误不重试）</span>
+          <span>上游出现临时错误时自动重试（是否重试由下方状态码规则决定）</span>
         </label>
       </div>
       <div class="retry-grid">
         <label>
-          <span>最多重试次数（-1 = 不限）</span>
+          <span>默认最多重试次数（-1 = 不限）</span>
           <input id="retry-max" type="number" min="-1" max="10" step="1" value="5" autocomplete="off">
         </label>
         <label>
@@ -208,7 +230,14 @@
           <input id="retry-attempt" type="number" min="-1" max="600" step="1" value="60" autocomplete="off">
         </label>
       </div>
-      <p class="hint">最多重试次数是首次失败之后的追加重试次数。单次超时只覆盖“连接 + 等待响应头”，流式正文仍由空闲看门狗保护；超过 MAX_BODY_BYTES 的流式上传请求体无法重放，不重试。<br><strong>填 -1 表示该维度不设上限</strong>：次数 -1 = 不限次数，时长 -1 = 不限时长（单次与总时长都可填 -1）。当次数、单次超时、总超时都已放开时，请求不再有任何时间/次数中断，只能靠客户端主动断开（明细记为 499）结束；此时 PROXY_TIMEOUT_MS 也不再生效。</p>
+      <div id="retry-rules"></div>
+      <button id="add-retry-rule" type="button">添加状态码规则</button>
+      <p class="hint">
+        状态码规则表就是重试白名单（从上到下匹配）：未命中任何规则的状态码不会重试。状态码用逗号/空格分隔，支持 <code>500-599</code> 区间与 <code>!</code> 排除；只写排除项时从默认白名单里扣除（如 <code>!503</code>）；<code>499</code> 永远不可重试。每行可单独覆盖次数、最长时长与间隔：次数与时长留空继承上面的全局值，间隔留空使用默认退避/不额外钳制；<strong>单条规则的最长时长不会超过总重试预算</strong>，它用于判断是否再发起下一次重试。规则范围：次数 0–10 或 -1，单条时长 5–3600 秒或 -1，最小/最大间隔 0–600000 毫秒。<br>
+        间隔表达式以毫秒为单位，<code>{n}</code> 表示第几次重试（首次为 1），支持 <code>+ - * / % ^</code> 与括号，例如 <code>500*2^{n-1}</code> 表示 500ms、1s、2s…；留空使用默认退避（500ms 起指数增长，上限 8s，带抖动）。最小/最大间隔只约束表达式或默认退避算出的等待，上游 <code>Retry-After</code> 仍优先（上限 30 秒）。<br>
+        最多重试次数是首次失败之后的追加重试次数；单次超时只覆盖“连接 + 等待响应头”，流式正文仍由空闲看门狗保护；超过 MAX_BODY_BYTES 的流式上传请求体无法重放，不重试。<br>
+        <strong>填 -1 表示该维度不设上限</strong>：次数 -1 = 不限次数，时长 -1 = 不限时长（单次与总时长都可填 -1）。当次数、单次超时、总超时都已放开时，请求不再有任何时间/次数中断，只能靠客户端主动断开（明细记为 499）结束；此时 PROXY_TIMEOUT_MS 也不再生效。
+      </p>
     </section>
 
     <section aria-labelledby="hold-title">
@@ -241,6 +270,7 @@
       'use strict';
       const $ = (id) => document.getElementById(id);
       const list = $('headers');
+      const ruleList = $('retry-rules');
       const status = $('status');
 
       function setStatus(message, isError) {
@@ -286,11 +316,131 @@
         return ms < 0 ? -1 : Math.round(ms / 1000);
       }
 
+      function labeledField(labelText, input) {
+        const label = document.createElement('label');
+        const text = document.createElement('span');
+        text.textContent = labelText;
+        label.append(text, input);
+        return label;
+      }
+
+      function textInput(value, placeholder) {
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.spellcheck = false;
+        input.autocomplete = 'off';
+        input.placeholder = placeholder;
+        input.value = value ?? '';
+        return input;
+      }
+
+      function numberInput(value, placeholder, { min, max } = {}) {
+        const input = document.createElement('input');
+        input.type = 'number';
+        input.step = '1';
+        input.autocomplete = 'off';
+        input.placeholder = placeholder;
+        if (min !== undefined) input.min = String(min);
+        if (max !== undefined) input.max = String(max);
+        input.value = value === null || value === undefined ? '' : String(value);
+        return input;
+      }
+
+      function optionalNumber(input) {
+        const raw = input.value.trim();
+        if (!raw) return null;
+        const number = Number(raw);
+        return Number.isFinite(number) ? number : null;
+      }
+
+      function optionalSecondsAsMs(input) {
+        const seconds = optionalNumber(input);
+        if (seconds === null) return null;
+        return seconds < 0 ? -1 : Math.round(seconds * 1000);
+      }
+
+      function retryRuleRow(rule) {
+        const source = rule && typeof rule === 'object' ? rule : {};
+        const row = document.createElement('div');
+        row.className = 'retry-rule';
+
+        const statuses = textInput(source.statuses || '', '如 503 或 500-599,!501');
+        const maxRetries = numberInput(source.maxRetries ?? '', '留空继承全局', { min: -1, max: 10 });
+        const maxElapsed = numberInput(
+          source.maxElapsedMs === null || source.maxElapsedMs === undefined
+            ? ''
+            : msToSeconds(source.maxElapsedMs, ''),
+          '留空只受总预算限制',
+          { min: -1, max: 3600 },
+        );
+        const delayExpr = textInput(
+          typeof source.delayExpr === 'string' ? source.delayExpr : '',
+          '留空 = 默认退避，如 500*2^{n-1}',
+        );
+        const minDelay = numberInput(source.minDelayMs ?? '', '如 200', { min: 0, max: 600000 });
+        const maxDelay = numberInput(source.maxDelayMs ?? '', '如 8000', { min: 0, max: 600000 });
+
+        const grid = document.createElement('div');
+        grid.className = 'retry-rule-grid';
+        grid.append(
+          labeledField('状态码 / 区间（白名单）', statuses),
+          labeledField('最多重试次数（留空继承全局，-1 不限）', maxRetries),
+          labeledField('最长重试时长（秒，留空继承总预算，-1 不限）', maxElapsed),
+          labeledField('间隔表达式（毫秒）', delayExpr),
+          labeledField('最小间隔（毫秒）', minDelay),
+          labeledField('最大间隔（毫秒）', maxDelay),
+        );
+
+        const remove = document.createElement('button');
+        remove.type = 'button';
+        remove.className = 'row-remove';
+        remove.textContent = '删除规则';
+        remove.addEventListener('click', () => row.remove());
+
+        const foot = document.createElement('div');
+        foot.className = 'retry-rule-foot';
+        foot.append(remove);
+
+        row.append(grid, foot);
+        ruleList.appendChild(row);
+      }
+
+      function renderRetryRules(rules) {
+        ruleList.textContent = '';
+        const rows = Array.isArray(rules) ? rules : [];
+        for (const rule of rows) retryRuleRow(rule);
+        // An empty rule list is a valid state (status-based retries disabled);
+        // show one blank row so the section is still editable.
+        if (!ruleList.children.length) retryRuleRow(null);
+        syncRetryDisabled();
+      }
+
+      function readRetryRules() {
+        const rules = [];
+        for (const row of ruleList.children) {
+          const inputs = row.querySelectorAll('input');
+          const statuses = inputs[0].value.trim();
+          if (!statuses) continue;
+          rules.push({
+            statuses,
+            maxRetries: optionalNumber(inputs[1]),
+            maxElapsedMs: optionalSecondsAsMs(inputs[2]),
+            delayExpr: inputs[3].value.trim(),
+            minDelayMs: optionalNumber(inputs[4]),
+            maxDelayMs: optionalNumber(inputs[5]),
+          });
+        }
+        return rules;
+      }
+
       function syncRetryDisabled() {
         const disabled = !$('retry-enabled').checked;
         for (const id of ['retry-max', 'retry-total', 'retry-attempt']) {
           $(id).disabled = disabled;
         }
+        $('add-retry-rule').disabled = disabled;
+        for (const input of ruleList.querySelectorAll('input')) input.disabled = disabled;
+        for (const button of ruleList.querySelectorAll('button')) button.disabled = disabled;
       }
 
       function syncHoldDisabled() {
@@ -305,6 +455,7 @@
         $('retry-max').value = Math.round(numberOr(config.retryMaxRetries, 5));
         $('retry-total').value = msToSeconds(config.retryTotalTimeoutMs, 300);
         $('retry-attempt').value = msToSeconds(config.retryAttemptTimeoutMs, 60);
+        renderRetryRules(config.retryRules);
         $('hold-enabled').checked = config.holdEnabled !== false;
         $('hold-heartbeat').value = msToSeconds(config.holdHeartbeatMs, 3);
         syncRetryDisabled();
@@ -341,6 +492,7 @@
           includeUsage: $('include-usage').checked,
           stripInjectedUsage: $('strip-usage').checked,
           retryEnabled: $('retry-enabled').checked,
+          retryRules: readRetryRules(),
           retryMaxRetries: readNumberOf('retry-max', 5),
           retryTotalTimeoutMs: readSecondsAsMs('retry-total', 300),
           retryAttemptTimeoutMs: readSecondsAsMs('retry-attempt', 60),
@@ -379,11 +531,16 @@
       }
 
       $('add-header').addEventListener('click', () => headerRow(null));
+      $('add-retry-rule').addEventListener('click', () => {
+        retryRuleRow(null);
+        syncRetryDisabled();
+      });
       $('save').addEventListener('click', save);
       $('retry-enabled').addEventListener('change', syncRetryDisabled);
       $('hold-enabled').addEventListener('change', syncHoldDisabled);
       syncRetryDisabled();
       syncHoldDisabled();
+      renderRetryRules([]);
       load();
     })();
   </script>

@@ -180,6 +180,91 @@ test('keeps the hold alive across automatic retries and still forwards the answe
   assert.equal(mock.hits.length, 2);
 });
 
+test('replays a temporary multimodal 4xx and still streams the answer', async (t) => {
+  const transientError = {
+    error: {
+      message: 'An error occurred in model serving, error message is: '
+        + '[Temporary multimodal download failure: timeout]',
+      type: 'invalid_request_error',
+    },
+  };
+  const { base, mock, records } = await fixture(t, {
+    handler: async (_req, res, index) => {
+      if (index === 0) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(transientError));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(sseChunk('看到了', { prompt_tokens: 7, completion_tokens: 2 }));
+      res.write('data: [DONE]\n\n');
+      res.end();
+    },
+  });
+
+  const response = await fetch(proxyUrl(base, mock, '/v1/chat/completions'), {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: STREAM_BODY,
+  });
+  assert.equal(response.status, 200, 'the 200 was already held for the client');
+  const body = await response.text();
+  assert.match(body, /"content":"看到了"/);
+  assert.doesNotMatch(body, /multimodal download failure/);
+  assert.equal(mock.hits.length, 2, 'the failed first attempt was replayed once');
+
+  const record = await waitFor(() => records[0]);
+  assert.equal(record.status, 200);
+  assert.equal(record.input, 7);
+});
+
+test('a deterministic 400 is never replayed inside the held stream', async (t) => {
+  const { base, mock, records } = await fixture(t, {
+    handler: (_req, res) => {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'image too large for this model' } }));
+    },
+  });
+
+  const response = await fetch(proxyUrl(base, mock, '/v1/chat/completions'), {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: STREAM_BODY,
+  });
+  const body = await response.text();
+  assert.match(body, /"status":400/);
+  assert.match(body, /image too large/);
+  assert.equal(mock.hits.length, 1);
+
+  const record = await waitFor(() => records[0]);
+  assert.equal(record.status, 400);
+});
+
+test('the temporary multimodal replay is capped even when retries are unlimited', async (t) => {
+  const transientError = {
+    error: { message: '[Temporary multimodal download failure: timeout]' },
+  };
+  const { base, mock, records } = await fixture(t, {
+    handler: (_req, res) => {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(transientError));
+    },
+    settings: { retryMaxRetries: -1, retryTotalTimeoutMs: -1, retryAttemptTimeoutMs: -1 },
+  });
+
+  const response = await fetch(proxyUrl(base, mock, '/v1/chat/completions'), {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: STREAM_BODY,
+  });
+  const body = await response.text();
+  assert.match(body, /multimodal download failure/);
+  assert.equal(mock.hits.length, 3, 'first attempt + the two allowed replays, then stop');
+
+  const record = await waitFor(() => records[0]);
+  assert.equal(record.status, 400);
+});
+
 test('writes upstream HTTP errors into the held stream and closes it cleanly', async (t) => {
   const { base, mock, records } = await fixture(t, {
     handler: (_req, res) => {

@@ -12,12 +12,23 @@ import {
 } from './admin-config.js';
 import { createMediaAccumulator } from './media.js';
 import {
+  convertProtocolResponse,
+  convertProtocolResponseToSse,
+  createSseProtocolBridge,
+  fromOpenAiChatRequest,
+  normalizeProtocol,
+  toOpenAiChatRequest,
+} from './protocol-bridge.js';
+import {
   backoffDelayMs,
+  findRetryRule,
   isRetriableNetworkError,
-  isRetriableStatus,
+  isTransientUpstreamError,
   resolveRetryPolicy,
   retryAfterDelayMs,
+  retryDelayMs,
   sleep,
+  TRANSIENT_UPSTREAM_MAX_RETRIES,
 } from './retry.js';
 import { createUsageAccumulator } from './usage.js';
 import { clientIp, json, sanitizeText, text } from './util.js';
@@ -457,6 +468,57 @@ function validateTarget(url, config, ownAddresses) {
   return url;
 }
 
+function protocolEndpoint(pathname) {
+  const match = /(\/chat\/completions\/?|\/responses?\/?|\/messages\/?|\/models\/([^/:]+):(generateContent|streamGenerateContent)\/?$)$/i.exec(pathname);
+  if (!match) return null;
+  const endpoint = match[0];
+  const lower = endpoint.toLowerCase();
+  const protocol = lower.includes('/chat/completions') ? 'occ'
+    : lower.includes('/responses') ? 'ors'
+      : lower.includes('/messages') ? 'ams' : 'ggc';
+  return {
+    protocol,
+    model: protocol === 'ggc' ? decodeURIComponentSafe(match[2]) : null,
+    action: protocol === 'ggc' ? match[3] : null,
+    basePath: pathname.slice(0, match.index).replace(/\/+$/, ''),
+  };
+}
+
+function decodeURIComponentSafe(value) {
+  try { return decodeURIComponent(value); } catch { return value; }
+}
+
+function protocolEndpointPath(protocol, model = null, streaming = false, basePath = '') {
+  const versionPath = basePath || (protocol === 'ggc' ? '/v1beta' : '/v1');
+  if (protocol === 'occ') return `${versionPath}/chat/completions`;
+  if (protocol === 'ors') return `${versionPath}/responses`;
+  if (protocol === 'ams') return `${versionPath}/messages`;
+  if (protocol === 'ggc') {
+    const safeModel = model || '__tokenflow_model_required__';
+    return `${versionPath}/models/${encodeURIComponent(safeModel)}:${streaming ? 'streamGenerateContent' : 'generateContent'}`;
+  }
+  throw new ProxyUrlError('不支持的协议代号');
+}
+
+function applyProtocolRoute(url, route, clientEndpoint) {
+  const basePath = route.basePath || '';
+  const resolvedModel = route.model || clientEndpoint.model || null;
+  const streaming = clientEndpoint.action === 'streamGenerateContent';
+  const prefix = basePath || (route.upstreamProtocol === 'ggc' ? '/v1beta' : '/v1');
+  const endpoint = protocolEndpointPath(route.upstreamProtocol, resolvedModel, streaming, prefix);
+  url.pathname = endpoint;
+  if (route.upstreamProtocol === 'ggc' && streaming && !url.searchParams.has('alt')) {
+    url.searchParams.set('alt', 'sse');
+  }
+  return {
+    clientProtocol: clientEndpoint.protocol,
+    upstreamProtocol: route.upstreamProtocol,
+    model: resolvedModel,
+    streaming,
+    basePath: prefix,
+  };
+}
+
 /**
  * Accepts:
  *   /https://api.openai.com/v1/chat/completions?foo=bar
@@ -475,6 +537,10 @@ export function resolveTarget(req, config, ownAddresses = new Set()) {
   const rawQuery = queryIndex >= 0 ? requestUrl.slice(queryIndex) : '';
   const pathPart = rawPath.replace(/^\/+/, '');
   const withoutProxyPrefix = pathPart.replace(/^proxy\//i, '');
+  const routeMatch = /^(occ|ors|ams|ggc)\/(.+)$/i.exec(withoutProxyPrefix);
+  const upstreamProtocol = routeMatch ? normalizeProtocol(routeMatch[1]) : null;
+  const routeTarget = routeMatch ? routeMatch[2] : withoutProxyPrefix;
+  const protocolRoute = routeMatch ? { upstreamProtocol, clientProtocol: null, model: null, streaming: false } : null;
 
   const exactHeader = req.headers['x-tokenflow-target'];
   const baseHeader = req.headers['x-tokenflow-upstream'];
@@ -484,16 +550,16 @@ export function resolveTarget(req, config, ownAddresses = new Set()) {
     if (typeof exactHeader === 'string' && exactHeader.trim()) {
       url = new URL(exactHeader.trim());
       appendQuery(url, rawQuery);
-    } else if (/^https?:\/\//i.test(withoutProxyPrefix)) {
-      url = new URL(withoutProxyPrefix + rawQuery);
-    } else if (/^https?%3a%2f%2f/i.test(withoutProxyPrefix)) {
-      url = new URL(decodeWholeTarget(withoutProxyPrefix));
+    } else if (/^https?:\/\//i.test(routeTarget)) {
+      url = new URL(routeTarget + rawQuery);
+    } else if (/^https?%3a%2f%2f/i.test(routeTarget)) {
+      url = new URL(decodeWholeTarget(routeTarget));
       appendQuery(url, rawQuery);
     } else if (typeof baseHeader === 'string' && baseHeader.trim()) {
-      url = joinBaseUrl(baseHeader.trim(), withoutProxyPrefix);
+      url = joinBaseUrl(baseHeader.trim(), routeTarget);
       appendQuery(url, rawQuery);
     } else if (config.defaultUpstream) {
-      url = joinBaseUrl(config.defaultUpstream, withoutProxyPrefix);
+      url = joinBaseUrl(config.defaultUpstream, routeTarget);
       appendQuery(url, rawQuery);
     } else {
       throw new ProxyUrlError('缺少上游地址。请在路径前追加完整 BaseURL，例如 /https://api.openai.com/v1/...');
@@ -503,6 +569,34 @@ export function resolveTarget(req, config, ownAddresses = new Set()) {
     throw new ProxyUrlError('目标 URL 无效');
   }
 
+  if (upstreamProtocol) {
+    const clientEndpoint = protocolEndpoint(url.pathname);
+    if (!clientEndpoint) {
+      throw new ProxyUrlError('协议转发路由必须在原 BaseURL 后包含客户端端点路径，例如 /v1/chat/completions');
+    }
+    // Preserve the BaseURL root path while replacing the client protocol
+    // endpoint. This is important when a DSH adapter appends its own /v1/... to
+    // a configured BaseURL that already ends in /v1.
+    let basePath = clientEndpoint.basePath;
+    // DSH usually appends the operation suffix (for example /chat/completions)
+    // to an API root ending in /v1. If a client appends the version segment too,
+    // collapse only a duplicated terminal /v1 or /v1beta; otherwise preserve a
+    // vendor prefix such as /openai/v1 exactly.
+    basePath = basePath.replace(/(\/v1(?:beta)?)\1$/i, '$1');
+    if (upstreamProtocol === 'ggc') {
+      if (/\/v1beta\/v1$/i.test(basePath)) basePath = basePath.replace(/\/v1$/i, '');
+      else if (/\/v1$/i.test(basePath) && !/\/v1beta$/i.test(basePath)) basePath = basePath.replace(/\/v1$/i, '/v1beta');
+    } else if (/\/v1beta$/i.test(basePath)) {
+      basePath = basePath.replace(/\/v1beta$/i, '/v1');
+    }
+    const route = {
+      upstreamProtocol,
+      model: clientEndpoint.model || null,
+      basePath,
+    };
+    Object.assign(protocolRoute, applyProtocolRoute(url, route, clientEndpoint));
+    url.tokenflowProtocolRoute = protocolRoute;
+  }
   return validateTarget(url, config, ownAddresses);
 }
 
@@ -596,6 +690,19 @@ async function readRequestBody(req, bufferLimit, timeoutMs = 0) {
   }
 }
 
+function decodeProtocolRequestBody(buffer, contentEncoding = '') {
+  const encoding = String(contentEncoding).toLowerCase();
+  const maxOutputLength = 32 * 1024 * 1024;
+  try {
+    if (encoding.includes('gzip')) return gunzipSync(buffer, { maxOutputLength });
+    if (encoding.includes('br')) return brotliDecompressSync(buffer, { maxOutputLength });
+    if (encoding.includes('deflate')) return inflateSync(buffer, { maxOutputLength });
+  } catch {
+    return null;
+  }
+  return buffer;
+}
+
 function requestBodyInfo(buffer, contentType = '', contentEncoding = '') {
   const result = { model: null, stream: false, parsed: null };
   if (!buffer?.length) return result;
@@ -645,14 +752,16 @@ function findModel(value, depth = 0) {
   return null;
 }
 
-function responseHeaders(upstream, req, requestId, isStream, allowedOrigin) {
+function responseHeaders(upstream, req, requestId, isStream, allowedOrigin, protocolBridge = false) {
   const headers = {};
   for (const [key, value] of upstream.headers.entries()) {
     const lower = key.toLowerCase();
     if (HOP_BY_HOP.has(lower)) continue;
     if (lower === 'content-encoding' || lower === 'set-cookie') continue;
+    if (protocolBridge && lower === 'content-length') continue;
     headers[key] = value;
   }
+  if (protocolBridge) headers['content-type'] = 'text/event-stream; charset=utf-8';
   if (allowedOrigin) {
     headers['access-control-allow-origin'] = allowedOrigin;
     headers['access-control-expose-headers'] = 'x-request-id, x-tokenflow-request-id, x-ratelimit-limit-requests, x-ratelimit-remaining-requests';
@@ -952,6 +1061,34 @@ function relayingHeaders(req, contentLength = null, ip = null, settings = null) 
   return headers;
 }
 
+function protocolRequestHeaders(headers, route) {
+  if (!route) return headers;
+  const authorization = headers.get('authorization') || '';
+  const bearer = /^Bearer\s+(.+)$/i.exec(authorization)?.[1];
+  const apiKey = headers.get('x-api-key');
+  if (route.upstreamProtocol === 'ams') {
+    if (!headers.has('x-api-key') && (bearer || headers.has('x-goog-api-key'))) {
+      headers.set('x-api-key', bearer || headers.get('x-goog-api-key'));
+    }
+    headers.delete('x-goog-api-key');
+    headers.delete('authorization');
+    if (!headers.has('anthropic-version')) headers.set('anthropic-version', '2023-06-01');
+  } else if (route.upstreamProtocol === 'ggc') {
+    if (!headers.has('x-goog-api-key') && (bearer || apiKey)) headers.set('x-goog-api-key', bearer || apiKey);
+    headers.delete('x-api-key');
+    headers.delete('authorization');
+  } else if ((route.upstreamProtocol === 'occ' || route.upstreamProtocol === 'ors')
+    && headers.has('x-goog-api-key') && bearer) {
+    headers.delete('x-goog-api-key');
+  } else if ((route.upstreamProtocol === 'occ' || route.upstreamProtocol === 'ors')
+    && (apiKey || headers.has('x-goog-api-key')) && !bearer) {
+    headers.set('authorization', `Bearer ${apiKey || headers.get('x-goog-api-key')}`);
+    headers.delete('x-api-key');
+    headers.delete('x-goog-api-key');
+  }
+  return headers;
+}
+
 function safeErrorCode(error) {
   return sanitizeText(
     String(error?.cause?.code || error?.code || error?.name || 'network_error'),
@@ -1056,8 +1193,8 @@ function heldHeaders(allowedOrigin, requestId) {
  * can only travel inside the stream: one data event carrying the error object,
  * then [DONE] so a client ends cleanly instead of waiting for more bytes.
  */
-function heldErrorFrame({ status, message, code, requestId }) {
-  const payload = {
+function heldErrorFrame({ status, message, code, requestId, protocolRoute = null }) {
+  let payload = {
     error: {
       message,
       type: 'tokenflow_proxy_error',
@@ -1066,7 +1203,18 @@ function heldErrorFrame({ status, message, code, requestId }) {
       request_id: requestId,
     },
   };
-  return Buffer.from(`data: ${JSON.stringify(payload)}\n\ndata: [DONE]\n\n`);
+  let output = `data: ${JSON.stringify(payload)}\n\n`;
+  if (protocolRoute?.clientProtocol === 'ams') {
+    output = `event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: code, message } })}\n\n`;
+    output += `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`;
+  } else if (protocolRoute?.clientProtocol === 'ors') {
+    output = `event: response.failed\ndata: ${JSON.stringify({ type: 'response.failed', response: { id: `resp_${requestId}`, object: 'response', status: 'failed', error: { code, message } } })}\n\n`;
+  } else if (protocolRoute?.clientProtocol === 'ggc') {
+    payload = { error: { code, message, status: 'INTERNAL' } };
+    output = `data: ${JSON.stringify(payload)}\n\n`;
+  }
+  if (protocolRoute?.clientProtocol !== 'ams' && protocolRoute?.clientProtocol !== 'ors') output += 'data: [DONE]\n\n';
+  return Buffer.from(output);
 }
 
 /** Pull a human-readable message out of an upstream error/JSON body. */
@@ -1092,17 +1240,37 @@ async function readBoundedText(stream, limit = HELD_ERROR_BODY_LIMIT) {
   if (!stream) return '';
   const chunks = [];
   let size = 0;
+  let truncated = false;
   try {
     for await (const raw of stream) {
       const chunk = raw instanceof Uint8Array ? raw : Buffer.from(raw);
-      if (size + chunk.length > limit) break;
+      if (size + chunk.length > limit) {
+        truncated = true;
+        break;
+      }
       chunks.push(chunk);
       size += chunk.length;
     }
   } catch {
     // Whatever arrived before the socket died is enough for an error message.
   }
-  return Buffer.concat(chunks).toString('utf8');
+  const result = Buffer.concat(chunks).toString('utf8');
+  return truncated ? `${result}\n__TOKENFLOW_TRUNCATED__` : result;
+}
+
+/**
+ * Held mode may need the upstream error body twice: first to decide whether the
+ * 400 is the retryable temporary-multimodal class, then (if it is not) to build
+ * the in-stream error frame. A provider that never closes the error body must
+ * not park the request, so the read is bounded by the same drain timer as before.
+ */
+async function readHeldErrorBody(upstream) {
+  const drainTimer = setTimeout(() => { void cancelBody(upstream.body); }, HELD_ERROR_BODY_WAIT_MS);
+  try {
+    return await readBoundedText(upstream.body);
+  } finally {
+    clearTimeout(drainTimer);
+  }
 }
 
 async function fetchFollowingSafeRedirects(startUrl, options, config, ownAddresses, rejectSelfTarget) {
@@ -1264,13 +1432,24 @@ export function createProxyHandler({
       });
     }
 
+    const protocolRoute = target.tokenflowProtocolRoute || null;
+    const protocolConversion = Boolean(protocolRoute && protocolRoute.clientProtocol !== protocolRoute.upstreamProtocol);
     let body = null;
     let bodyStream = null;
     let bodyPreview = Buffer.alloc(0);
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       try {
-        const read = await readRequestBody(req, config.maxBodyBytes, config.proxyTimeoutMs);
+        // Protocol adapters need to inspect JSON, including base64 multimodal
+        // payloads. Keep the cap explicit so large uploads never silently reach
+        // an incompatible endpoint with an unconverted source-protocol body.
+        const bodyBufferLimit = protocolConversion ? 32 * 1024 * 1024 : config.maxBodyBytes;
+        const read = await readRequestBody(req, bodyBufferLimit, config.proxyTimeoutMs);
         if (read.stream) {
+          if (protocolConversion) {
+            read.stream.destroy?.();
+            req.resume();
+            return respondError(res, 413, '协议转换请求体超过 32 MiB 上限');
+          }
           bodyStream = read.stream;
           bodyPreview = read.preview;
         } else {
@@ -1291,6 +1470,55 @@ export function createProxyHandler({
           ? requestHintsFromPrefix(body, contentType)
           : requestBodyInfo(body, contentType, req.headers['content-encoding']))
       : requestHintsFromPrefix(bodyPreview, contentType);
+    let protocolBodyTransformed = false;
+    if (protocolRoute) {
+      protocolRoute.model = protocolRoute.model || bodyInfo.model || null;
+      protocolRoute.streaming = Boolean(protocolRoute.streaming || bodyInfo.stream || /text\/event-stream/i.test(String(req.headers.accept || '')));
+      if (protocolRoute.clientProtocol !== protocolRoute.upstreamProtocol
+        && body && body.length <= 32 * 1024 * 1024
+        && (JSON_TYPE.test(contentType) || Boolean(req.headers['content-encoding']) || body[0] === 0x7b)) {
+        const decodedBody = decodeProtocolRequestBody(body, req.headers['content-encoding']);
+        try {
+          if (!decodedBody || decodedBody.length > 32 * 1024 * 1024) throw new Error('unsupported or oversized compressed JSON');
+          const originalPayload = JSON.parse(decodedBody.toString('utf8'));
+          protocolRoute.model = protocolRoute.model || (typeof originalPayload.model === 'string' ? originalPayload.model : null);
+          protocolRoute.streaming = Boolean(protocolRoute.streaming || originalPayload.stream === true);
+          const openAiPayload = toOpenAiChatRequest(originalPayload, protocolRoute.clientProtocol);
+          const upstreamPayload = fromOpenAiChatRequest(openAiPayload, protocolRoute.upstreamProtocol, {
+            model: protocolRoute.model,
+            streaming: protocolRoute.streaming,
+          });
+          body = Buffer.from(JSON.stringify(upstreamPayload));
+          protocolBodyTransformed = true;
+          bodyInfo = {
+            ...bodyInfo,
+            parsed: upstreamPayload,
+            model: protocolRoute.model || bodyInfo.model || upstreamPayload.model || null,
+            stream: protocolRoute.streaming,
+          };
+        } catch (error) {
+          if (error instanceof ProxyUrlError) throw error;
+          if (req.headers['content-encoding'] && !decodedBody) {
+            req.resume();
+            return respondError(res, 415, '协议转换不支持无法解压的 Content-Encoding 请求体');
+          }
+          if (decodedBody && decodedBody.length > 32 * 1024 * 1024) {
+            req.resume();
+            return respondError(res, 413, '协议转换请求体超过 32 MiB 上限');
+          }
+          req.resume();
+          return respondError(res, 400, '协议转换需要有效的 JSON 请求体');
+        }
+      }
+      if (protocolRoute.upstreamProtocol === 'ggc') {
+        if (!protocolRoute.model) {
+          req.resume();
+          return respondError(res, 400, 'Gemini 上游需要请求体 model 或 /v1beta/models/{model}:generateContent 路径');
+        }
+        target.pathname = `${protocolRoute.basePath}/models/${encodeURIComponent(protocolRoute.model)}:${protocolRoute.streaming ? 'streamGenerateContent' : 'generateContent'}`;
+        if (protocolRoute.streaming && !target.searchParams.has('alt')) target.searchParams.set('alt', 'sse');
+      }
+    }
     // A large uncompressed body is only sniffed from its prefix above, and the
     // `stream` flag usually sits after the messages array. Scan the full buffer
     // so held mode (and usage injection) still recognises the request.
@@ -1300,7 +1528,7 @@ export function createProxyHandler({
     // Ask OpenAI-compatible streaming endpoints for a usage tail when the
     // client did not request one; the response filter below decides whether
     // that synthetic tail is visible to the client.
-    const usageCapture = maybeInjectUsage({
+    const usageCapture = protocolRoute ? { body, bodyInfo, injected: false, clientRequested: false } : maybeInjectUsage({
       req,
       body,
       bodyInfo,
@@ -1311,9 +1539,11 @@ export function createProxyHandler({
     bodyInfo = usageCapture.bodyInfo;
     const modelFromPath = target.pathname.match(/\/models\/([^/:]+)/)?.[1] || null;
     const requestModel = bodyInfo.model || safeDecodeOrNull(modelFromPath);
-    const streamHint = bodyInfo.stream
-      || /streamGenerateContent|:stream/i.test(target.pathname)
-      || /text\/event-stream/i.test(String(req.headers.accept || ''));
+    const streamHint = protocolRoute
+      ? Boolean(protocolRoute.streaming || /text\/event-stream/i.test(String(req.headers.accept || '')))
+      : (bodyInfo.stream
+        || /streamGenerateContent|:stream/i.test(target.pathname)
+        || /text\/event-stream/i.test(String(req.headers.accept || '')));
 
     // Provider identity is the upstream base URL host (plus non-default port).
     // Never guess from the model ID.
@@ -1380,8 +1610,9 @@ export function createProxyHandler({
     // request arrival: time spent reading the client body is not a retry.
     // An unlimited total becomes Infinity, so every budget comparison is a
     // no-op and only the client can end the loop.
+    const retryStartedAt = Date.now();
     const retryDeadline = Number.isFinite(retryPolicy.totalTimeoutMs)
-      ? Date.now() + retryPolicy.totalTimeoutMs
+      ? retryStartedAt + retryPolicy.totalTimeoutMs
       : Number.POSITIVE_INFINITY;
     const retryLimitLabel = Number.isFinite(retryPolicy.maxRetries) ? retryPolicy.maxRetries : '∞';
     const outgoingBody = bodyStream
@@ -1394,6 +1625,14 @@ export function createProxyHandler({
     let lastError = null;
     let lastTimedOut = false;
     let budgetExhausted = false;
+    // The 4xx body is read once in held mode: either to classify a temporary
+    // multimodal failure (worth replaying) or to build the in-stream error frame.
+    let heldErrorRaw = null;
+    let transientRetries = 0;
+    // Per-rule counters, so one status rule's "retry at most N times" is not
+    // eaten by another rule; the request-wide total budget still bounds all of
+    // them together.
+    const ruleRetries = new Map();
 
     for (;;) {
       attempts += 1;
@@ -1423,13 +1662,30 @@ export function createProxyHandler({
       attemptTimer?.unref?.();
 
       let retryDelay = null;
+      // The deadline that must still be open after the wait; a rule's own
+      // duration cap can only shorten the global one.
+      let retryDeadlineForDelay = retryDeadline;
+      let retryRule = null;
+      let retryRuleCount = 0;
+      let retryRuleLimit = retryPolicy.maxRetries;
+      let transientRetry = false;
       try {
         const fetched = await fetchFollowingSafeRedirects(target, {
           method: req.method,
           // Streaming bodies are forwarded chunked: the client's declared
           // Content-Length cannot be trusted (a lying length makes undici throw
           // and turns a large upload into a 502), so we never re-send it.
-          headers: relayingHeaders(req, null, ip, settings),
+          headers: protocolRequestHeaders(
+            (() => {
+              const headers = relayingHeaders(req, protocolBodyTransformed && body ? body.length : null, ip, settings);
+              if (protocolBodyTransformed) {
+                headers.delete('content-encoding');
+                headers.delete('content-md5');
+              }
+              return headers;
+            })(),
+            protocolRoute,
+          ),
           body: outgoingBody,
           duplex: bodyStream ? 'half' : undefined,
           signal: attemptController.signal,
@@ -1438,15 +1694,49 @@ export function createProxyHandler({
         lastError = null;
         lastTimedOut = false;
 
-        if (retryPolicy.enabled && !clientClosed && !controller.signal.aborted
-          && isRetriableStatus(upstream.status)) {
-          const waitBudget = Math.max(0, retryDeadline - Date.now());
+        const canRetryNow = retryPolicy.enabled && !clientClosed && !controller.signal.aborted;
+        const rule = canRetryNow
+          ? findRetryRule(retryPolicy.rules, upstream.status)
+          : null;
+        if (rule) {
+          const used = ruleRetries.get(rule) || 0;
+          // A rule may set its own count; otherwise the global default applies.
+          const limit = rule.maxRetries ?? retryPolicy.maxRetries;
+          // "For this error, retry for at most X": the rule deadline is capped
+          // by the request-wide total budget, never the other way around.
+          const deadline = Number.isFinite(rule.maxElapsedMs)
+            ? Math.min(retryDeadline, retryStartedAt + rule.maxElapsedMs)
+            : retryDeadline;
+          const waitBudget = Math.max(0, deadline - Date.now());
           // A provider hint wins over our own backoff, but both must fit inside
           // what is left of the retry window.
           const delay = retryAfterDelayMs(upstream.headers.get('retry-after'))
-            ?? backoffDelayMs(retries);
-          if (retries < retryPolicy.maxRetries && replayable && delay < waitBudget) {
+            ?? retryDelayMs(rule, used + 1);
+          if (used < limit && replayable && delay < waitBudget) {
             retryDelay = delay;
+            retryDeadlineForDelay = deadline;
+            retryRule = rule;
+            retryRuleCount = used + 1;
+            retryRuleLimit = limit;
+          }
+        } else if (canRetryNow && held && replayable
+          && upstream.status >= 400 && upstream.status <= 499) {
+          // Only keep-alive comments have reached the client so far, so a 4xx
+          // body can still be inspected without giving up the chance to replay.
+          // A relay that reports a *temporary* multimodal fetch failure as a 400
+          // gets another attempt; deterministic 4xx answers are still forwarded
+          // untouched. The cap is separate from `retryMaxRetries` because `-1`
+          // (unlimited) must not turn a slow provider into an endless hold.
+          heldErrorRaw = await readHeldErrorBody(upstream);
+          if (isTransientUpstreamError(upstream.status, heldErrorRaw)
+            && transientRetries < TRANSIENT_UPSTREAM_MAX_RETRIES) {
+            const waitBudget = Math.max(0, retryDeadline - Date.now());
+            const delay = backoffDelayMs(retries);
+            if (retries < retryPolicy.maxRetries && delay < waitBudget) {
+              retryDelay = delay;
+              transientRetry = true;
+              transientRetries += 1;
+            }
           }
         }
         if (retryDelay != null) {
@@ -1455,10 +1745,17 @@ export function createProxyHandler({
           // finishes, and the retry must not inherit that wait.
           void cancelBody(upstream.body);
           upstream = null;
+          heldErrorRaw = null;
           retries += 1;
+          if (retryRule) ruleRetries.set(retryRule, retryRuleCount);
+          const attemptLabel = transientRetry
+            ? `第 ${transientRetries}/${TRANSIENT_UPSTREAM_MAX_RETRIES} 次重试（临时多模态错误）`
+            : retryRule
+              ? `第 ${retryRuleCount}/${Number.isFinite(retryRuleLimit) ? retryRuleLimit : '∞'} 次重试`
+              : `第 ${retries}/${retryLimitLabel} 次重试`;
           console.warn(
             `[proxy] ${req.method} ${target.host}${target.pathname} · 上游 ${retriedStatus} · `
-            + `第 ${retries}/${retryLimitLabel} 次重试（${retryDelay}ms 后）`,
+            + `${attemptLabel}（${retryDelay}ms 后）`,
           );
         }
       } catch (error) {
@@ -1475,7 +1772,10 @@ export function createProxyHandler({
           && retriableFailure) {
           const waitBudget = Math.max(0, retryDeadline - Date.now());
           const delay = backoffDelayMs(retries);
-          if (delay < waitBudget) retryDelay = delay;
+          if (delay < waitBudget) {
+            retryDelay = delay;
+            retryDeadlineForDelay = retryDeadline;
+          }
         }
         if (retryDelay != null) {
           retries += 1;
@@ -1497,7 +1797,7 @@ export function createProxyHandler({
       if (retryDelay == null) break;
       if (!(await sleep(retryDelay, controller.signal))) break;
       if (clientClosed || controller.signal.aborted) break;
-      if (retryDeadline - Date.now() <= 0) {
+      if (retryDeadlineForDelay - Date.now() <= 0) {
         // Between-attempt budget exhaustion: the previous retriable response
         // was already discarded, so report the timeout instead of firing a
         // zero-length attempt at an upstream that keeps failing.
@@ -1554,7 +1854,7 @@ export function createProxyHandler({
           const code = budgetExhausted || timedOut
             ? 'upstream_timeout'
             : (lastError instanceof ProxyUrlError ? 'proxy_target_rejected' : 'upstream_unreachable');
-          res.end(heldErrorFrame({ status, message, code, requestId }));
+          res.end(heldErrorFrame({ status, message, code, requestId, protocolRoute }));
         } else {
           respondError(res, status, message);
         }
@@ -1565,12 +1865,11 @@ export function createProxyHandler({
     if (held && upstream.status >= 400) {
       // The 200 is already on the wire, so the upstream's error can only travel
       // inside the stream. Drain (a bounded part of) the error body first so the
-      // client sees the provider's own message instead of a generic one.
+      // client sees the provider's own message instead of a generic one. The
+      // body may already be buffered from the retry classification above.
       stopHeartbeat();
       const ttfbMs = Date.now() - started;
-      const drainTimer = setTimeout(() => { void cancelBody(upstream.body); }, HELD_ERROR_BODY_WAIT_MS);
-      const rawError = await readBoundedText(upstream.body);
-      clearTimeout(drainTimer);
+      const rawError = heldErrorRaw ?? await readHeldErrorBody(upstream);
       clearTimeout(timeout);
       res.off('close', onClientClose);
       const message = heldErrorMessage(rawError, `上游返回 ${upstream.status}`);
@@ -1600,15 +1899,60 @@ export function createProxyHandler({
           message,
           code: 'upstream_error',
           requestId,
+          protocolRoute,
         }));
       }
       return;
     }
 
     const ttfbMs = Date.now() - started;
-    const responseType = String(upstream.headers.get('content-type') || '');
-    const isStream = SSE_TYPE.test(responseType)
-      || Boolean(streamHint && upstream.body && !/json/i.test(responseType));
+    let responseType = String(upstream.headers.get('content-type') || '');
+    const sourceIsStream = SSE_TYPE.test(responseType);
+    const sourceFormat = /ndjson/i.test(responseType) && !/text\/event-stream/i.test(responseType) ? 'ndjson' : 'sse';
+    let responseProtocolBridge = protocolRoute
+      && upstream.status < 400
+      && protocolRoute.clientProtocol !== protocolRoute.upstreamProtocol
+      && (req.method === 'HEAD' || !upstream.body || !sourceIsStream)
+      ? null
+      : (protocolRoute && upstream.status < 400 && protocolRoute.clientProtocol !== protocolRoute.upstreamProtocol
+          ? createSseProtocolBridge(protocolRoute.upstreamProtocol, protocolRoute.clientProtocol, requestModel, { sourceFormat })
+          : null);
+    if (protocolRoute && protocolRoute.clientProtocol !== protocolRoute.upstreamProtocol && !sourceIsStream && upstream.body) {
+      // Probe a clone so an oversized/malformed provider body can still be
+      // forwarded byte-for-byte when it cannot be safely adapted.
+      const responseCopy = upstream.clone();
+      const translatedText = await readBoundedText(responseCopy.body, config.maxCaptureBytes);
+      try {
+        const parsed = JSON.parse(translatedText);
+        if (upstream.status >= 400) throw new Error('preserve upstream error response');
+        if (streamHint) {
+          const encoded = convertProtocolResponseToSse(parsed, protocolRoute.upstreamProtocol, protocolRoute.clientProtocol, requestModel);
+          upstream = new Response(encoded, {
+            status: upstream.status,
+            headers: [
+              ...[...upstream.headers.entries()].filter(([key]) => !['content-length', 'content-encoding', 'transfer-encoding', 'content-type'].includes(key.toLowerCase())),
+              ['content-type', 'text/event-stream; charset=utf-8'],
+            ],
+          });
+          responseType = 'text/event-stream; charset=utf-8';
+        } else {
+          const converted = convertProtocolResponse(parsed, protocolRoute.upstreamProtocol, protocolRoute.clientProtocol, requestModel);
+          const encoded = Buffer.from(JSON.stringify(converted));
+          upstream = new Response(encoded, {
+            status: upstream.status,
+            headers: [...upstream.headers.entries()].filter(([key]) => !['content-length', 'content-encoding', 'transfer-encoding'].includes(key.toLowerCase())),
+          });
+          responseType = String(upstream.headers.get('content-type') || 'application/json');
+        }
+      } catch {
+        // A non-standard or malformed response remains transparent rather than
+        // being replaced with an adapter-generated error.
+      }
+      responseProtocolBridge = null;
+    }
+    const isStream = responseProtocolBridge
+      ? true
+      : (SSE_TYPE.test(responseType) || Boolean(streamHint && upstream.body && !/json/i.test(responseType)));
     const parser = createResponseParser(config.maxCaptureBytes, {
       pathname: target.pathname,
       model: requestModel,
@@ -1627,7 +1971,7 @@ export function createProxyHandler({
     let model = requestModel;
 
     if (!held) {
-      res.writeHead(upstream.status, responseHeaders(upstream, req, requestId, isStream, allowedOrigin));
+      res.writeHead(upstream.status, responseHeaders(upstream, req, requestId, isStream, allowedOrigin, Boolean(responseProtocolBridge)));
       res.flushHeaders?.();
     }
 
@@ -1699,7 +2043,8 @@ export function createProxyHandler({
           // large media/stream responses.
           const chunk = rawChunk instanceof Uint8Array ? rawChunk : Buffer.from(rawChunk);
           parser.feed(chunk, responseType);
-          const outgoing = usageStripper ? usageStripper.push(chunk) : chunk;
+          const bridged = responseProtocolBridge ? responseProtocolBridge.push(chunk) : chunk;
+          const outgoing = bridged && usageStripper ? usageStripper.push(bridged) : bridged;
           if (!outgoing || !outgoing.length) continue;
           // Fast path: when the socket accepts the chunk immediately, skip the
           // await entirely; only a full kernel buffer parks the forwarding loop.
@@ -1714,7 +2059,10 @@ export function createProxyHandler({
           }
         }
         if (!res.writableEnded && !res.destroyed) {
-          const tail = usageStripper?.finish();
+          const protocolTail = responseProtocolBridge?.finish();
+          const usageTail = protocolTail && usageStripper ? usageStripper.push(protocolTail) : protocolTail;
+          const strippedTail = usageStripper?.finish();
+          const tail = usageStripper ? strippedTail : usageTail;
           if (tail && tail.length) {
             const sent = sendChunk(tail);
             if (sent === false) markClientClosed();
@@ -1746,6 +2094,7 @@ export function createProxyHandler({
               message: streamError.message,
               code: streamTimedOut ? 'upstream_timeout' : 'upstream_stream_error',
               requestId,
+              protocolRoute,
             }));
           } else {
             res.destroy(error);

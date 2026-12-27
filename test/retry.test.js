@@ -2,25 +2,171 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   RETRY_DEFAULTS,
+  RETRY_STATUS_WHITELIST_DEFAULT,
   RETRY_UNLIMITED,
+  TRANSIENT_UPSTREAM_MAX_RETRIES,
   backoffDelayMs,
+  defaultRetryRules,
+  evaluateDelayExpression,
+  findRetryRule,
   isRetriableNetworkError,
-  isRetriableStatus,
+  isTransientUpstreamError,
+  normalizeRetryRules,
   normalizeRetrySettings,
   resolveRetryPolicy,
   retryAfterDelayMs,
+  retryDelayMs,
   sleep,
 } from '../src/retry.js';
 
-test('transient statuses are retriable, deterministic ones are not', () => {
+test('the default rules retry the historical transient statuses', () => {
+  const policy = resolveRetryPolicy({});
   for (const status of [408, 425, 429, 500, 502, 503, 504, 520, 599]) {
-    assert.equal(isRetriableStatus(status), true, `status ${status} should retry`);
+    assert.ok(findRetryRule(policy.rules, status), `status ${status} should retry`);
   }
   for (const status of [200, 204, 301, 304, 400, 401, 403, 404, 409, 422, 499, 501, 600, 0]) {
-    assert.equal(isRetriableStatus(status), false, `status ${status} should not retry`);
+    assert.equal(findRetryRule(policy.rules, status), null, `status ${status} should not retry`);
   }
-  assert.equal(isRetriableStatus(undefined), false);
-  assert.equal(isRetriableStatus('503'), true);
+  assert.equal(findRetryRule(policy.rules, '503')?.statuses.has(503), true);
+  assert.equal(findRetryRule(policy.rules, undefined), null);
+});
+
+test('status rules accept ranges, exclusions, per-rule overrides and ordering', () => {
+  const stored = normalizeRetryRules([
+    { statuses: ' 503, 500-502, !501 ' },
+    {
+      statuses: '429',
+      maxRetries: 2,
+      maxElapsedMs: 30_000,
+      delayExpr: '1000',
+      minDelayMs: 500,
+      maxDelayMs: 8000,
+    },
+  ]);
+  assert.deepEqual(stored, [
+    {
+      statuses: '503,500-502,!501',
+      maxRetries: null,
+      maxElapsedMs: null,
+      delayExpr: '',
+      minDelayMs: null,
+      maxDelayMs: null,
+    },
+    {
+      statuses: '429',
+      maxRetries: 2,
+      maxElapsedMs: 30_000,
+      delayExpr: '1000',
+      minDelayMs: 500,
+      maxDelayMs: 8000,
+    },
+  ]);
+
+  const policy = resolveRetryPolicy({ retryRules: stored });
+  assert.equal(findRetryRule(policy.rules, 500)?.statuses.has(500), true);
+  assert.equal(findRetryRule(policy.rules, 501), null);
+  assert.equal(findRetryRule(policy.rules, 503)?.maxRetries, null);
+  assert.equal(findRetryRule(policy.rules, 429)?.maxRetries, 2);
+  assert.equal(findRetryRule(policy.rules, 429)?.maxElapsedMs, 30_000);
+  assert.equal(findRetryRule(policy.rules, 429)?.delayExpr, '1000');
+
+  // Rules are matched top-down: an earlier broad range hides a later exact code.
+  const overlapping = resolveRetryPolicy({
+    retryRules: [
+      { statuses: '500-599', maxRetries: 1 },
+      { statuses: '503', maxRetries: 5 },
+    ],
+  });
+  assert.equal(findRetryRule(overlapping.rules, 503)?.maxRetries, 1);
+
+  // An exclusion-only spec subtracts from the default whitelist.
+  const exclusionOnly = resolveRetryPolicy({ retryRules: [{ statuses: '!503' }] });
+  assert.equal(findRetryRule(exclusionOnly.rules, 503), null);
+  assert.equal(findRetryRule(exclusionOnly.rules, 502)?.statuses.has(502), true);
+});
+
+test('a blank rule list disables status-based retries; unusable input falls back', () => {
+  assert.deepEqual(normalizeRetryRules([]), []);
+  assert.deepEqual(resolveRetryPolicy({ retryRules: [] }).rules, []);
+  assert.equal(findRetryRule(resolveRetryPolicy({ retryRules: [] }).rules, 503), null);
+  // Blank rows are dropped; a list that only had blank rows means "none".
+  assert.deepEqual(normalizeRetryRules([{ statuses: '' }]), []);
+  // A list with non-empty but unusable rows falls back to the default rules.
+  assert.deepEqual(normalizeRetryRules([{ statuses: 'nope' }]), defaultRetryRules());
+  assert.equal(normalizeRetryRules(undefined)[0].statuses, RETRY_STATUS_WHITELIST_DEFAULT);
+  // 499 can never be whitelisted, even explicitly.
+  assert.deepEqual(normalizeRetryRules([{ statuses: '499' }]), defaultRetryRules());
+  assert.equal(findRetryRule(resolveRetryPolicy({ retryRules: [{ statuses: '499' }] }).rules, 499), null);
+});
+
+test('rule fields are clamped, canonicalized and kept free of min/max conflicts', () => {
+  const [clamped] = normalizeRetryRules([{
+    statuses: '500-599',
+    maxRetries: 99,
+    maxElapsedMs: 1,
+    delayExpr: 'not math',
+    minDelayMs: -5,
+    maxDelayMs: 400,
+  }]);
+  assert.equal(clamped.maxRetries, 10);
+  assert.equal(clamped.maxElapsedMs, 5_000);
+  assert.equal(clamped.delayExpr, '');
+  assert.equal(clamped.minDelayMs, null);
+  assert.equal(clamped.maxDelayMs, 400);
+
+  const [expr] = normalizeRetryRules([{ statuses: '503', delayExpr: ' 500*2^{n-1} ' }]);
+  assert.equal(expr.delayExpr, '500*2^{n-1}');
+
+  const [conflict] = normalizeRetryRules([{ statuses: '503', minDelayMs: 900, maxDelayMs: 500 }]);
+  assert.equal(conflict.maxDelayMs, 900);
+
+  // Unlimited count is stored as -1 and becomes Infinity on the request path.
+  const [unlimited] = normalizeRetryRules([{ statuses: '503', maxRetries: -4 }]);
+  assert.equal(unlimited.maxRetries, RETRY_UNLIMITED);
+  assert.equal(findRetryRule(resolveRetryPolicy({ retryRules: [unlimited] }).rules, 503)?.maxRetries, Number.POSITIVE_INFINITY);
+});
+
+test('delay expressions understand {n}, arithmetic, precedence and clamp in retryDelayMs', () => {
+  assert.equal(evaluateDelayExpression('500', 1), 500);
+  assert.equal(evaluateDelayExpression('500*2^{n-1}', 1), 500);
+  assert.equal(evaluateDelayExpression('500*2^{n-1}', 4), 4000);
+  assert.equal(evaluateDelayExpression('500 * 2 ^ n', 1), 1000);
+  assert.equal(evaluateDelayExpression('100+2*3', 3), 106);
+  assert.equal(evaluateDelayExpression('(100+200)/2', 1), 150);
+  assert.equal(evaluateDelayExpression('2**n', 3), 8);
+  assert.equal(evaluateDelayExpression('-500*2^{n-1}+2000', 1), 1500);
+  assert.equal(evaluateDelayExpression('', 1), null);
+  assert.equal(evaluateDelayExpression('oops', 1), null);
+  assert.equal(evaluateDelayExpression('1/0', 1), null);
+
+  const rule = { delayExpr: '1000*{n}', minDelayMs: 500, maxDelayMs: 2500 };
+  assert.equal(retryDelayMs(rule, 1), 1000);
+  assert.equal(retryDelayMs(rule, 2), 2000);
+  assert.equal(retryDelayMs(rule, 3), 2500);
+  assert.equal(retryDelayMs({ delayExpr: '10', minDelayMs: 400 }, 1), 400);
+  // Without an expression the historical jittered backoff is kept.
+  const legacy = retryDelayMs({ delayExpr: '', minDelayMs: null, maxDelayMs: null }, 1);
+  assert.ok(legacy >= 375 && legacy <= 625, `legacy backoff out of range: ${legacy}`);
+  // An unparsable injected expression also falls back to the legacy backoff.
+  const broken = retryDelayMs({ delayExpr: 'nope' }, 1);
+  assert.ok(broken >= 375 && broken <= 625, `fallback backoff out of range: ${broken}`);
+});
+
+test('only the explicit temporary-multimodal class of 4xx is replayable', () => {
+  const multimodal = '{"error":{"message":"An error occurred in model serving, error message is: '
+    + '[Temporary multimodal download failure: timeout]","type":"invalid_request_error"}}';
+  assert.equal(isTransientUpstreamError(400, multimodal), true);
+  assert.equal(isTransientUpstreamError(429, multimodal), true);
+  // The whole point of the narrow match: ordinary client errors never replay.
+  assert.equal(isTransientUpstreamError(400, '{"error":{"message":"model must be a string"}}'), false);
+  assert.equal(isTransientUpstreamError(422, '{"error":{"message":"image too large"}}'), false);
+  assert.equal(isTransientUpstreamError(401, multimodal), false);
+  assert.equal(isTransientUpstreamError(500, multimodal), false);
+  assert.equal(isTransientUpstreamError(400, ''), false);
+  assert.equal(isTransientUpstreamError(400, null), false);
+  // A localized provider message is recognized too.
+  assert.equal(isTransientUpstreamError(400, '{"error":{"message":"多模态图片下载超时"}}'), true);
+  assert.equal(TRANSIENT_UPSTREAM_MAX_RETRIES >= 1, true);
 });
 
 test('backoff grows exponentially, stays jittered and is capped', () => {
@@ -57,6 +203,7 @@ test('Retry-After understands seconds and HTTP dates, and is capped', () => {
 test('stored settings are normalized and clamped to the admin ranges', () => {
   assert.deepEqual(normalizeRetrySettings({}), {
     retryEnabled: true,
+    retryRules: defaultRetryRules(),
     retryMaxRetries: 5,
     retryTotalTimeoutMs: 300_000,
     retryAttemptTimeoutMs: 60_000,
@@ -64,6 +211,11 @@ test('stored settings are normalized and clamped to the admin ranges', () => {
   assert.equal(normalizeRetrySettings(undefined).retryMaxRetries, RETRY_DEFAULTS.maxRetries);
   assert.equal(normalizeRetrySettings({ retryEnabled: false }).retryEnabled, false);
   assert.equal(normalizeRetrySettings({ retryEnabled: 'yes' }).retryEnabled, true);
+
+  // The rule list is normalized together with the numeric fields.
+  assert.deepEqual(normalizeRetrySettings({ retryRules: [] }).retryRules, []);
+  const withRule = normalizeRetrySettings({ retryRules: [{ statuses: '429', maxRetries: -2 }] });
+  assert.equal(withRule.retryRules[0].maxRetries, RETRY_UNLIMITED);
 
   // Counts are integers: 0..10; a negative value means unlimited (-1).
   assert.equal(normalizeRetrySettings({ retryMaxRetries: -3 }).retryMaxRetries, RETRY_UNLIMITED);
@@ -95,24 +247,34 @@ test('stored settings are normalized and clamped to the admin ranges', () => {
 });
 
 test('the request-path policy keeps injected small values (for tests) and defaults', () => {
-  assert.deepEqual(resolveRetryPolicy(undefined), {
-    enabled: true,
-    maxRetries: 5,
-    totalTimeoutMs: 300_000,
-    attemptTimeoutMs: 60_000,
-  });
+  const defaults = resolveRetryPolicy(undefined);
+  assert.equal(defaults.enabled, true);
+  assert.equal(defaults.maxRetries, 5);
+  assert.equal(defaults.totalTimeoutMs, 300_000);
+  assert.equal(defaults.attemptTimeoutMs, 60_000);
+  assert.equal(defaults.rules.length, 1);
+  assert.equal(findRetryRule(defaults.rules, 503)?.statuses.has(503), true);
+
   assert.equal(resolveRetryPolicy({ retryEnabled: false }).enabled, false);
-  assert.deepEqual(resolveRetryPolicy({
+  const custom = resolveRetryPolicy({
     retryMaxRetries: 2,
     retryTotalTimeoutMs: 900,
     retryAttemptTimeoutMs: 150,
-  }), {
-    enabled: true,
-    maxRetries: 2,
-    totalTimeoutMs: 900,
-    attemptTimeoutMs: 150,
   });
+  assert.equal(custom.maxRetries, 2);
+  assert.equal(custom.totalTimeoutMs, 900);
+  assert.equal(custom.attemptTimeoutMs, 150);
   assert.equal(resolveRetryPolicy({ retryMaxRetries: -4 }).maxRetries, Number.POSITIVE_INFINITY);
+
+  // Rule fields are not admin-clamped on the request path, so tests can inject
+  // sub-second budgets and delays.
+  const injected = resolveRetryPolicy({
+    retryRules: [{ statuses: '503', maxRetries: 1, maxElapsedMs: 200, delayExpr: '50*{n}' }],
+  });
+  const rule = findRetryRule(injected.rules, 503);
+  assert.equal(rule?.maxRetries, 1);
+  assert.equal(rule?.maxElapsedMs, 200);
+  assert.equal(rule?.delayExpr, '50*{n}');
 
   // -1 (stored unlimited) becomes Infinity for the request path.
   const unbounded = resolveRetryPolicy({

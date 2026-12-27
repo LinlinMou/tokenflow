@@ -7,6 +7,7 @@ import test from 'node:test';
 import { createAdminConfig } from '../src/admin-config.js';
 import { createProxyHandler, createSelfTargetGuard } from '../src/proxy.js';
 import { Store } from '../src/store.js';
+import { convertProtocolResponse, createSseProtocolBridge, fromOpenAiChatRequest, toOpenAiChatRequest } from '../src/protocol-bridge.js';
 import { startMockUpstream } from './mock-upstream.js';
 
 async function fixture(t, overrides = {}, handlerExtras = {}) {
@@ -72,6 +73,175 @@ function rawRequest(url, headers = {}) {
     req.end();
   });
 }
+
+test('protocol bridge preserves reasoning and maps OpenAI chat requests between protocols', () => {
+  const responses = toOpenAiChatRequest({
+    model: 'reasoning-model',
+    instructions: 'system prompt',
+    input: [{ role: 'user', content: [{ type: 'input_text', text: 'hello' }] }],
+    max_output_tokens: 2048,
+    reasoning: { effort: 'high' },
+    metadata: { request_tag: 'keep-me' },
+  }, 'ors');
+  assert.equal(responses.messages[0].role, 'system');
+  assert.equal(responses.messages[1].content, 'hello');
+  assert.equal(responses.max_completion_tokens, 2048);
+  assert.deepEqual(responses.reasoning, { effort: 'high' });
+  assert.deepEqual(responses.metadata, { request_tag: 'keep-me' });
+
+  const anthropic = fromOpenAiChatRequest({
+    model: 'reasoning-model',
+    messages: [
+      { role: 'system', content: 'rules' },
+      { role: 'assistant', content: 'answer', reasoning_content: 'private thoughts' },
+    ],
+    max_tokens: 900,
+  }, 'ams', { model: 'reasoning-model' });
+  assert.equal(anthropic.system, 'rules');
+  assert.equal(anthropic.messages[0].content[0].thinking, 'private thoughts');
+  assert.equal(anthropic.messages[0].content[1].text, 'answer');
+  assert.equal(anthropic.max_tokens, 900);
+
+  const converted = convertProtocolResponse({
+    id: 'resp-test',
+    model: 'reasoning-model',
+    output: [
+      { type: 'reasoning', summary: [{ text: 'reasoning retained' }] },
+      { type: 'message', content: [{ type: 'output_text', text: 'done' }] },
+    ],
+    usage: { input_tokens: 12, output_tokens: 7, output_tokens_details: { reasoning_tokens: 5 } },
+  }, 'ors', 'occ');
+  assert.equal(converted.choices[0].message.reasoning_content, 'reasoning retained');
+  assert.equal(converted.choices[0].message.content, 'done');
+  assert.equal(converted.usage.prompt_tokens, 12);
+  assert.equal(converted.usage.completion_tokens_details.reasoning_tokens, 5);
+});
+
+test('SSE bridge retains reasoning and tool-call deltas across protocols', () => {
+  const bridge = createSseProtocolBridge('occ', 'ams');
+  const source = [
+    { id: 'stream-1', model: 'reasoner', choices: [{ index: 0, delta: { reasoning_content: 'thinking' }, finish_reason: null }] },
+    { id: 'stream-1', model: 'reasoner', choices: [{ index: 0, delta: { content: 'answer' }, finish_reason: null }] },
+    { id: 'stream-1', model: 'reasoner', choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'lookup', arguments: '{"q":' } }] }, finish_reason: null }] },
+    { id: 'stream-1', model: 'reasoner', choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: '"x"}' } }] }, finish_reason: null }] },
+    { id: 'stream-1', model: 'reasoner', choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] },
+  ];
+  let output = '';
+  for (const value of source) output += bridge.push(Buffer.from(`data: ${JSON.stringify(value)}\n\n`))?.toString() || '';
+  output += bridge.finish()?.toString() || '';
+  assert.match(output, /thinking_delta/);
+  assert.match(output, /text_delta/);
+  assert.match(output, /tool_use/);
+  assert.match(output, /partial_json/);
+  assert.match(output, /tool_use/);
+  assert.match(output, /message_stop/);
+  assert.match(output, /max_tokens|tool_use/);
+});
+
+test('SSE bridge accepts NDJSON chunks and maps to OpenAI Responses', () => {
+  const bridge = createSseProtocolBridge('ggc', 'ors', 'gemini-test', { sourceFormat: 'ndjson' });
+  let output = bridge.push(Buffer.from('{"candidates":[{"content":{"parts":[{"text":"hello"}]}}]}\n')).toString();
+  output += bridge.push(Buffer.from('{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1}}\n'))?.toString() || '';
+  output += bridge.finish()?.toString() || '';
+  assert.match(output, /response.output_text.delta/);
+  assert.match(output, /response.completed/);
+  assert.match(output, /hello/);
+});
+
+test('protocol-prefixed BaseURLs replace appended DSH endpoint and translate both directions', async (t) => {
+  const { base, mock } = await fixture(t);
+  let received;
+  const upstream = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    received = {
+      url: req.url,
+      headers: req.headers,
+      body: JSON.parse(Buffer.concat(chunks).toString('utf8')),
+    };
+    const body = Buffer.from(JSON.stringify({
+      id: 'msg_upstream',
+      type: 'message',
+      role: 'assistant',
+      model: 'claude-test',
+      content: [{ type: 'thinking', thinking: 'reasoning kept' }, { type: 'text', text: 'hello' }],
+      stop_reason: 'end_turn',
+      usage: { input_tokens: 4, output_tokens: 2 },
+    }));
+    res.writeHead(200, { 'content-type': 'application/json', 'content-length': body.length });
+    res.end(body);
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => upstream.close(resolve)));
+
+  const upstreamBase = `http://127.0.0.1:${upstream.address().port}/v1`;
+  const response = await fetch(`${base}/ams/${upstreamBase}/v1/chat/completions?beta=true`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer preserved' },
+    body: JSON.stringify({
+      model: 'claude-test',
+      messages: [{ role: 'assistant', content: 'hi', reasoning_content: 'think privately' }],
+      max_tokens: 512,
+      stream: false,
+      metadata: { trace: 'keep' },
+    }),
+  });
+  assert.equal(response.status, 200);
+  const result = await response.json();
+  assert.equal(received.url, '/v1/messages?beta=true');
+  assert.equal(received.body.max_tokens, 512);
+  assert.equal(received.body.messages[0].content[0].thinking, 'think privately');
+  assert.deepEqual(received.body.metadata, { trace: 'keep' });
+  assert.equal(received.headers['x-api-key'], 'preserved');
+  assert.equal(received.headers.authorization, undefined);
+  assert.equal(received.headers['anthropic-version'], '2023-06-01');
+  assert.equal(result.type, 'message');
+  assert.equal(result.content[0].thinking, 'reasoning kept');
+  assert.equal(result.content[1].text, 'hello');
+});
+
+test('protocol-prefixed GGC route maps OpenAI chat requests and Gemini response paths', async (t) => {
+  const { base } = await fixture(t);
+  let received;
+  const upstream = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    received = { url: req.url, headers: req.headers, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) };
+    const responseBody = Buffer.from(JSON.stringify({
+      modelVersion: 'gemini-test',
+      candidates: [{ content: { role: 'model', parts: [{ text: 'thinking', thought: true }, { text: 'hello' }] }, finishReason: 'STOP' }],
+      usageMetadata: { promptTokenCount: 9, candidatesTokenCount: 2, totalTokenCount: 11 },
+    }));
+    res.writeHead(200, { 'content-type': 'application/json', 'content-length': responseBody.length });
+    res.end(responseBody);
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => upstream.close(resolve)));
+
+  const response = await fetch(`${base}/ggc/http://127.0.0.1:${upstream.address().port}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer google-key' },
+    body: JSON.stringify({
+      model: 'gemini-test',
+      stream: true,
+      stream_options: { include_usage: true },
+      messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }] }],
+      max_tokens: 256,
+    }),
+  });
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('content-type'), /text\/event-stream/);
+  const output = await response.text();
+  assert.equal(received.url, '/v1beta/models/gemini-test:streamGenerateContent?alt=sse');
+  assert.equal(received.headers['x-goog-api-key'], 'google-key');
+  assert.equal(received.body.stream, undefined);
+  assert.equal(received.body.stream_options, undefined);
+  assert.equal(received.body.contents[0].parts[0].inlineData.mimeType, 'image/png');
+  assert.equal(received.body.contents[0].parts[0].inlineData.data, 'AAAA');
+  assert.match(output, /reasoning_content/);
+  assert.match(output, /hello/);
+  assert.match(output, /\[DONE\]/);
+});
 
 test('forwards a JSON chat completion, auth header and records usage', async (t) => {
   const { base, mock, records } = await fixture(t);
@@ -617,7 +787,10 @@ test('a client that stops reading stalls out instead of hanging forever', async 
   // errored, never reached the ledger, and held the upstream socket open.
   const upstream = createServer((req, res) => {
     res.writeHead(200, { 'content-type': 'text/event-stream' });
-    const payload = 'x'.repeat(8 * 1024);
+    // A chunk larger than the server's writable high-water mark is essential:
+    // with tiny chunks every write can flush synchronously to the kernel and the
+    // stalled consumer never produces backpressure on a fast loopback.
+    const payload = 'x'.repeat(64 * 1024);
     const timer = setInterval(() => res.write(`data: ${payload}\n\n`), 5);
     res.on('close', () => clearInterval(timer));
   });
@@ -659,7 +832,15 @@ test('local admin page stores header overrides and applies them upstream', async
   const page = await fetch(`${base}/`);
   assert.equal(page.status, 200);
   assert.match(page.headers.get('content-type'), /text\/html/);
-  assert.match(await page.text(), /代理管理/);
+  const pageHtml = await page.text();
+  assert.match(pageHtml, /代理管理/);
+  // Every element id the inline script looks up must exist in the markup.
+  const pageIds = new Set([...pageHtml.matchAll(/\sid="([^"]+)"/g)].map((match) => match[1]));
+  const pageScript = pageHtml.match(/<script>([\s\S]*?)<\/script>/)?.[1] || '';
+  const missingPageIds = [...pageScript.matchAll(/\$\('([^']+)'\)/g)]
+    .map((match) => match[1])
+    .filter((id) => !pageIds.has(id));
+  assert.deepEqual(missingPageIds, []);
 
   const seen = [];
   const upstream = createServer((req, res) => {
@@ -680,10 +861,26 @@ test('local admin page stores header overrides and applies them upstream', async
         { name: 'x-usage', value: '1' },
         { name: 'host', value: 'blocked.example' },
       ],
+      retryRules: [{
+        statuses: ' 429 , 503-504 ',
+        maxRetries: 2,
+        maxElapsedMs: 60_000,
+        delayExpr: '500*2^{n-1}',
+        minDelayMs: 500,
+        maxDelayMs: 8000,
+      }],
     }),
   })).json();
   assert.equal(saved.userAgent, 'TokenFlow-Admin-Test/1');
   assert.deepEqual(saved.headerOverrides, [{ name: 'x-usage', value: '1' }]);
+  assert.deepEqual(saved.retryRules, [{
+    statuses: '429,503-504',
+    maxRetries: 2,
+    maxElapsedMs: 60_000,
+    delayExpr: '500*2^{n-1}',
+    minDelayMs: 500,
+    maxDelayMs: 8000,
+  }]);
 
   const response = await fetch(`${base}/http://127.0.0.1:${upstreamPort}/check`, {
     method: 'POST',
@@ -698,4 +895,5 @@ test('local admin page stores header overrides and applies them upstream', async
   // Persisted settings are available to a handler created later.
   const reopened = createAdminConfig({ store });
   assert.equal(reopened.get().userAgent, 'TokenFlow-Admin-Test/1');
+  assert.deepEqual(reopened.get().retryRules, saved.retryRules);
 });

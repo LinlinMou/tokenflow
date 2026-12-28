@@ -503,7 +503,7 @@ function protocolEndpointPath(protocol, model = null, streaming = false, basePat
 function applyProtocolRoute(url, route, clientEndpoint) {
   const basePath = route.basePath || '';
   const resolvedModel = route.model || clientEndpoint.model || null;
-  const streaming = clientEndpoint.action === 'streamGenerateContent';
+  const streaming = String(clientEndpoint.action || '').toLowerCase() === 'streamgeneratecontent';
   const prefix = basePath || (route.upstreamProtocol === 'ggc' ? '/v1beta' : '/v1');
   const endpoint = protocolEndpointPath(route.upstreamProtocol, resolvedModel, streaming, prefix);
   url.pathname = endpoint;
@@ -1312,6 +1312,11 @@ async function fetchFollowingSafeRedirects(startUrl, options, config, ownAddress
       headers.delete('authorization');
       headers.delete('cookie');
       headers.delete('proxy-authorization');
+      // Protocol adapters may have translated Authorization to provider-specific
+      // key headers before redirect processing. They are credentials too and
+      // must not cross an origin boundary.
+      headers.delete('x-api-key');
+      headers.delete('x-goog-api-key');
     }
     if (method !== 'GET' && method !== 'HEAD' && response.status !== 307 && response.status !== 308) {
       method = 'GET';
@@ -1483,7 +1488,9 @@ export function createProxyHandler({
           const originalPayload = JSON.parse(decodedBody.toString('utf8'));
           protocolRoute.model = protocolRoute.model || (typeof originalPayload.model === 'string' ? originalPayload.model : null);
           protocolRoute.streaming = Boolean(protocolRoute.streaming || originalPayload.stream === true);
-          const openAiPayload = toOpenAiChatRequest(originalPayload, protocolRoute.clientProtocol);
+          const openAiPayload = toOpenAiChatRequest(originalPayload, protocolRoute.clientProtocol, {
+            model: protocolRoute.model,
+          });
           const upstreamPayload = fromOpenAiChatRequest(openAiPayload, protocolRoute.upstreamProtocol, {
             model: protocolRoute.model,
             streaming: protocolRoute.streaming,

@@ -23,6 +23,20 @@ function cloneObject(value) {
   return value && typeof value === 'object' && !Array.isArray(value) ? { ...value } : {};
 }
 
+function geminiText(content) {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content.map((part) => {
+      if (typeof part === 'string') return part;
+      if (typeof part?.text === 'string') return part.text;
+      if (part?.type === 'text' && typeof part.text === 'string') return part.text;
+      return '';
+    }).join('');
+  }
+  if (typeof content?.text === 'string') return content.text;
+  return '';
+}
+
 function contentText(content) {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return '';
@@ -45,6 +59,73 @@ function contentText(content) {
     return parts.map((part) => typeof part === 'string' ? part : part.text).join('');
   }
   return parts;
+}
+
+function normalizeGeminiContent(parts) {
+  const converted = [];
+  for (const part of parts || []) {
+    if (typeof part?.text === 'string') converted.push({ type: 'text', text: part.text });
+    else if (part?.inlineData) converted.push({
+      type: 'image_url',
+      image_url: {
+        url: `data:${part.inlineData.mimeType || 'image/jpeg'};base64,${part.inlineData.data || ''}`,
+        mime_type: part.inlineData.mimeType,
+      },
+    });
+    else if (part?.fileData) converted.push({
+      type: 'image_url',
+      image_url: { url: part.fileData.fileUri, mime_type: part.fileData.mimeType },
+    });
+  }
+  if (converted.every((part) => part.type === 'text')) return converted.map((part) => part.text).join('');
+  return converted;
+}
+
+function toOpenAiToolChoice(choice, source) {
+  if (choice == null) return choice;
+  if (source === 'ggc') {
+    const config = choice.functionCallingConfig || choice;
+    const mode = String(config.mode || 'AUTO').toUpperCase();
+    if (mode === 'NONE') return 'none';
+    if (mode === 'ANY') {
+      const name = config.allowedFunctionNames?.[0];
+      return name ? { type: 'function', function: { name } } : 'required';
+    }
+    return 'auto';
+  }
+  if (source === 'ams') {
+    if (choice.type === 'tool' && choice.name) return { type: 'function', function: { name: choice.name } };
+    if (choice.type === 'any') return 'required';
+    if (choice.type === 'none') return 'none';
+    return 'auto';
+  }
+  if (source === 'ors') {
+    if (choice.type === 'function' && choice.name) return { type: 'function', function: { name: choice.name } };
+    return choice;
+  }
+  return choice;
+}
+
+function fromOpenAiToolChoice(choice, target) {
+  if (choice == null) return choice;
+  const name = typeof choice === 'object' ? (choice.function?.name || choice.name) : null;
+  const mode = typeof choice === 'string' ? choice.toLowerCase() : (name ? 'required' : 'auto');
+  if (target === 'ors') {
+    if (name) return { type: 'function', name };
+    return ['none', 'auto', 'required'].includes(mode) ? mode : 'auto';
+  }
+  if (target === 'ams') {
+    if (name) return { type: 'tool', name };
+    if (mode === 'none') return { type: 'none' };
+    if (mode === 'required') return { type: 'any' };
+    return { type: 'auto' };
+  }
+  if (target === 'ggc') {
+    const config = { mode: mode === 'none' ? 'NONE' : mode === 'required' ? 'ANY' : 'AUTO' };
+    if (name) config.allowedFunctionNames = [name];
+    return { functionCallingConfig: config };
+  }
+  return choice;
 }
 
 function toOpenAiTools(tools, source) {
@@ -135,26 +216,20 @@ function toOpenAiMessages(input, source) {
     return input.map((item) => {
       const role = item?.role === 'model' ? 'assistant' : (item?.role || 'user');
       const parts = Array.isArray(item?.parts) ? item.parts : [];
-      const texts = [];
       const calls = [];
       const results = [];
       const reasoning = [];
       for (const part of parts) {
-        if (typeof part?.text === 'string') {
-          if (part.thought) reasoning.push(part.text);
-          else texts.push(part.text);
-        }
+        if (typeof part?.text === 'string' && part.thought) reasoning.push(part.text);
         else if (part?.functionCall) calls.push({
           id: part.functionCall.id || `${part.functionCall.name || 'call'}-${calls.length}`,
           type: 'function',
           function: { name: part.functionCall.name, arguments: JSON.stringify(part.functionCall.args ?? {}) },
         });
         else if (part?.functionResponse) results.push({ role: 'tool', tool_call_id: part.functionResponse.id, name: part.functionResponse.name, content: JSON.stringify(part.functionResponse.response ?? {}) });
-        else if (part?.inlineData) texts.push({ type: 'image_url', image_url: { url: `data:${part.inlineData.mimeType || 'image/jpeg'};base64,${part.inlineData.data || ''}`, mime_type: part.inlineData.mimeType } });
-        else if (part?.fileData) texts.push({ type: 'image_url', image_url: { url: part.fileData.fileUri, mime_type: part.fileData.mimeType } });
-        else texts.push(part);
       }
-      const message = { role, content: texts.length ? texts : null };
+      const content = normalizeGeminiContent(parts.filter((part) => !part?.functionCall && !part?.functionResponse && !part?.thought));
+      const message = { role, content: content || null };
       if (reasoning.length) message.reasoning_content = reasoning.join('');
       if (calls.length) message.tool_calls = calls;
       return [message, ...results];
@@ -163,7 +238,7 @@ function toOpenAiMessages(input, source) {
   return [];
 }
 
-export function toOpenAiChatRequest(payload, sourceProtocol) {
+export function toOpenAiChatRequest(payload, sourceProtocol, { model = null } = {}) {
   const source = normalizeProtocol(sourceProtocol, 'occ');
   const input = cloneObject(payload);
   if (source === 'occ') return input;
@@ -191,6 +266,7 @@ export function toOpenAiChatRequest(payload, sourceProtocol) {
     delete output.systemInstruction;
     delete output.generationConfig;
     delete output.model;
+    delete output.toolConfig;
     const generation = cloneObject(input.generationConfig);
     if (generation.maxOutputTokens != null) output.max_tokens = generation.maxOutputTokens;
     if (generation.temperature != null) output.temperature = generation.temperature;
@@ -200,12 +276,16 @@ export function toOpenAiChatRequest(payload, sourceProtocol) {
       output.reasoning = generation.thinkingConfig;
       if (generation.thinkingConfig.thinkingLevel && output.reasoning_effort == null) output.reasoning_effort = generation.thinkingConfig.thinkingLevel.toLowerCase();
     }
-    if (input.systemInstruction) messages.unshift({ role: 'system', content: contentText(input.systemInstruction.parts || input.systemInstruction) });
+    if (input.systemInstruction) messages.unshift({ role: 'system', content: geminiText(input.systemInstruction.parts || input.systemInstruction) });
     if (input.model && !output.model) output.model = input.model;
     if (input.tools) output.tools = toOpenAiTools(input.tools, 'ggc');
   }
   output.messages = messages;
   if (input.tools && source !== 'ggc') output.tools = toOpenAiTools(input.tools, source);
+  const sourceToolChoice = input.tool_choice ?? (source === 'ggc' ? input.toolConfig : null);
+  if (sourceToolChoice != null) output.tool_choice = toOpenAiToolChoice(sourceToolChoice, source);
+  else delete output.tool_choice;
+  if (model && !output.model) output.model = model;
   return output;
 }
 
@@ -296,6 +376,7 @@ export function fromOpenAiChatRequest(payload, targetProtocol, { model = null, s
   const target = normalizeProtocol(targetProtocol, 'occ');
   const input = cloneObject(payload);
   if (target === 'occ') {
+    if (model && !input.model) input.model = model;
     if (streaming) input.stream = true;
     return input;
   }
@@ -304,8 +385,11 @@ export function fromOpenAiChatRequest(payload, targetProtocol, { model = null, s
   delete output.messages;
   delete output.stream;
   delete output.stream_options;
+  delete output.tool_choice;
   if (target === 'ors') {
     if (streaming) output.stream = true;
+    if (input.tool_choice != null) output.tool_choice = fromOpenAiToolChoice(input.tool_choice, target);
+    else delete output.tool_choice;
     const converted = toResponsesInput(messages);
     output.input = converted.input;
     if (converted.instructions) output.instructions = converted.instructions;
@@ -319,6 +403,8 @@ export function fromOpenAiChatRequest(payload, targetProtocol, { model = null, s
     delete output.response_format;
   } else if (target === 'ams') {
     if (streaming) output.stream = true;
+    if (input.tool_choice != null) output.tool_choice = fromOpenAiToolChoice(input.tool_choice, target);
+    else delete output.tool_choice;
     const system = messages.filter((message) => ['system', 'developer'].includes(message?.role)).map((message) => contentText(message.content)).filter(Boolean).join('\n');
     if (input.stop != null) output.stop_sequences = Array.isArray(input.stop) ? input.stop : [input.stop];
     delete output.stop;
@@ -344,6 +430,8 @@ export function fromOpenAiChatRequest(payload, targetProtocol, { model = null, s
     delete output.max_completion_tokens;
     delete output.reasoning_effort;
   } else if (target === 'ggc') {
+    if (input.tool_choice != null) output.toolConfig = fromOpenAiToolChoice(input.tool_choice, target);
+    else delete output.toolConfig;
     const converted = toGeminiContents(messages);
     output.contents = converted.contents;
     if (converted.systemInstruction) output.systemInstruction = converted.systemInstruction;
@@ -359,6 +447,7 @@ export function fromOpenAiChatRequest(payload, targetProtocol, { model = null, s
     if (Object.keys(generationConfig).length) output.generationConfig = generationConfig;
     if (Array.isArray(input.tools)) output.tools = [{ functionDeclarations: input.tools.filter((tool) => tool?.type === 'function').map((tool) => ({ name: tool.function?.name, description: tool.function?.description, parameters: tool.function?.parameters })) }];
     delete output.model;
+    delete output.tool_choice;
     delete output.max_tokens;
     delete output.max_completion_tokens;
     delete output.temperature;
@@ -371,13 +460,20 @@ export function fromOpenAiChatRequest(payload, targetProtocol, { model = null, s
 }
 
 function usageFrom(value, protocol) {
-  if (protocol === 'ams') return {
-    prompt_tokens: value?.input_tokens,
-    completion_tokens: value?.output_tokens,
-    total_tokens: (Number(value?.input_tokens) || 0) + (Number(value?.output_tokens) || 0),
-    prompt_tokens_details: { cached_tokens: value?.cache_read_input_tokens },
-    cache_creation_input_tokens: value?.cache_creation_input_tokens,
-  };
+  if (protocol === 'ams') {
+    const baseInput = Number(value?.input_tokens) || 0;
+    const cacheRead = Number(value?.cache_read_input_tokens) || 0;
+    const cacheWrite = Number(value?.cache_creation_input_tokens) || 0;
+    const promptTotal = baseInput + cacheRead + cacheWrite;
+    return {
+      prompt_tokens: promptTotal,
+      completion_tokens: value?.output_tokens,
+      total_tokens: promptTotal + (Number(value?.output_tokens) || 0),
+      prompt_tokens_details: { cached_tokens: cacheRead },
+      cache_read_input_tokens: cacheRead,
+      cache_creation_input_tokens: cacheWrite,
+    };
+  }
   if (protocol === 'ors') return {
     prompt_tokens: value?.input_tokens,
     completion_tokens: value?.output_tokens,
@@ -485,7 +581,9 @@ export function fromOpenAiChatResponse(payload, targetProtocol, fallbackModel = 
       output,
       output_text: content,
       usage: {
-        input_tokens: usage.prompt_tokens ?? usage.input_tokens ?? 0,
+        input_tokens: Math.max(0, (Number(usage.prompt_tokens ?? usage.input_tokens) || 0)
+          - (Number(usage.prompt_tokens_details?.cached_tokens) || 0)
+          - (Number(usage.cache_creation_input_tokens) || 0)),
         output_tokens: usage.completion_tokens ?? usage.output_tokens ?? 0,
         total_tokens: usage.total_tokens ?? 0,
         input_tokens_details: { cached_tokens: usage.prompt_tokens_details?.cached_tokens ?? 0 },
@@ -505,7 +603,9 @@ export function fromOpenAiChatResponse(payload, targetProtocol, fallbackModel = 
       stop_reason: choice.finish_reason === 'length' ? 'max_tokens' : (calls.length ? 'tool_use' : 'end_turn'),
       stop_sequence: null,
       usage: {
-        input_tokens: usage.prompt_tokens ?? usage.input_tokens ?? 0,
+        input_tokens: Math.max(0, (Number(usage.prompt_tokens ?? usage.input_tokens) || 0)
+          - (Number(usage.prompt_tokens_details?.cached_tokens) || 0)
+          - (Number(usage.cache_creation_input_tokens) || 0)),
         output_tokens: usage.completion_tokens ?? usage.output_tokens ?? 0,
         cache_read_input_tokens: usage.prompt_tokens_details?.cached_tokens ?? 0,
         cache_creation_input_tokens: usage.cache_creation_input_tokens ?? 0,
@@ -588,9 +688,12 @@ function extractStreamDelta(value, protocol) {
     } else if (type === 'response.function_call_arguments.delta') {
       result.toolCalls = [{ index: value.output_index || 0, id: value.item_id, function: { arguments: value.delta || '' } }];
     } else if (type === 'response.function_call_arguments.done') {
-      // The corresponding delta events have already delivered the complete
-      // argument JSON; replaying this final snapshot would duplicate it.
-      result.toolCalls = [];
+      result.toolCalls = [{
+        index: value.output_index || 0,
+        id: value.item_id,
+        snapshot: true,
+        function: { arguments: value.arguments || '' },
+      }];
     }
     result.done = type === 'response.completed' || type === 'response.failed';
     result.finishReason = value?.response?.status === 'incomplete' ? 'length' : (type === 'response.failed' ? 'error' : null);
@@ -694,28 +797,28 @@ export function createSseProtocolBridge(sourceProtocol, targetProtocol, fallback
       const state = toolStates.get(key) || { index: key, id: call.id || `call_${key}`, name: '', arguments: '' };
       if (call.id) state.id = call.id;
       if (call.function?.name) state.name = call.function.name;
-      if (call.function?.arguments) state.arguments += call.function.arguments;
+      if (call.function?.arguments) {
+        state.arguments = call.snapshot ? call.function.arguments : state.arguments + call.function.arguments;
+      }
       toolStates.set(key, state);
       return { ...call, index: key, id: state.id, function: { ...call.function, name: call.function?.name || state.name, arguments: call.function?.arguments || '' } };
     });
     if (source === target) {
       return frame(value, value?.type && target === 'ams' ? value.type : null);
     }
+    const incrementalTools = normalizedTools.filter((call) => !call.snapshot);
     if (target === 'occ') {
-      if (!delta.text && !delta.reasoning && !normalizedTools.length && !delta.done && !delta.usage) return '';
-      const toolCalls = normalizedTools.map((call, index) => ({
+      if (!delta.text && !delta.reasoning && !incrementalTools.length && !delta.done && !delta.usage) return '';
+      const toolCalls = incrementalTools.map((call, index) => ({
       index: call.index ?? index,
       ...(call.id ? { id: call.id } : {}),
       ...(call.type ? { type: call.type } : {}),
       ...(call.function?.name ? { function: { name: call.function.name } } : {}),
       ...(call.function?.arguments ? { function: { ...(call.function?.name ? { name: call.function.name } : {}), arguments: call.function.arguments } } : {}),
     }));
-      const openAiFinishReason = delta.finishReason === 'length' || delta.finishReason === 'max_tokens'
-        ? 'length'
-        : delta.finishReason === 'tool_use' || delta.finishReason === 'tool_calls' || toolCalls.length ? 'tool_calls'
-          : delta.done ? 'stop' : null;
-      const part = { id, object: 'chat.completion.chunk', model, choices: [{ index: 0, delta: { ...(delta.reasoning ? { reasoning_content: delta.reasoning } : {}), ...(delta.text ? { content: delta.text } : {}), ...(toolCalls.length ? { tool_calls: toolCalls } : {}) }, finish_reason: openAiFinishReason }] };
+      const part = { id, object: 'chat.completion.chunk', model, choices: [{ index: 0, delta: { ...(delta.reasoning ? { reasoning_content: delta.reasoning } : {}), ...(delta.text ? { content: delta.text } : {}), ...(toolCalls.length ? { tool_calls: toolCalls } : {}) }, finish_reason: null }] };
       if (delta.usage) part.usage = usageFrom(delta.usage, source);
+      if (delta.done) return '';
       return frame(part);
     }
     if (target === 'ams') {
@@ -734,7 +837,7 @@ export function createSseProtocolBridge(sourceProtocol, targetProtocol, fallback
         out += opened.out;
         out += frame({ type: 'content_block_delta', index: opened.block.index, delta: { type: 'text_delta', text: delta.text } }, 'content_block_delta');
       }
-      for (const call of normalizedTools) {
+      for (const call of incrementalTools) {
         const state = toolStates.get(call.index);
         const opened = anthropicBlock(`tool:${call.index}`, 'tool_use', { id: state.id, name: state.name });
         out += opened.out;
@@ -753,7 +856,7 @@ export function createSseProtocolBridge(sourceProtocol, targetProtocol, fallback
       }
       if (delta.text) out += frame({ type: 'response.output_text.delta', item_id: `${id}_msg`, output_index: 0, content_index: 0, delta: delta.text }, 'response.output_text.delta');
       if (delta.reasoning) out += frame({ type: 'response.reasoning_summary_text.delta', item_id: `${id}_reason`, output_index: 0, summary_index: 0, delta: delta.reasoning }, 'response.reasoning_summary_text.delta');
-      for (const call of normalizedTools) {
+      for (const call of incrementalTools) {
         const state = toolStates.get(call.index);
         if (!responseToolsStarted.has(call.index)) {
           responseToolsStarted.add(call.index);
@@ -767,13 +870,14 @@ export function createSseProtocolBridge(sourceProtocol, targetProtocol, fallback
       const parts = [];
       if (delta.reasoning) parts.push({ text: delta.reasoning, thought: true });
       if (delta.text) parts.push({ text: delta.text });
-      for (const call of normalizedTools) {
-        const state = toolStates.get(call.index);
-        if (geminiToolsEmitted.has(call.index)) continue;
-        if (delta.done) geminiToolsEmitted.add(call.index);
-        let args = {};
-        try { args = JSON.parse(state.arguments || '{}'); } catch { args = { partial_json: state.arguments }; }
-        parts.push({ functionCall: { id: state.id, name: state.name, args } });
+      if (delta.done) {
+        for (const state of toolStates.values()) {
+          if (geminiToolsEmitted.has(state.index)) continue;
+          geminiToolsEmitted.add(state.index);
+          let args = {};
+          try { args = JSON.parse(state.arguments || '{}'); } catch { args = { raw: state.arguments }; }
+          parts.push({ functionCall: { id: state.id, name: state.name, args } });
+        }
       }
       return parts.length || delta.done ? frame({ candidates: [{ content: { role: 'model', parts }, ...(delta.done ? { finishReason: delta.finishReason === 'length' ? 'MAX_TOKENS' : 'STOP' } : {}) }], ...(delta.usage ? { usageMetadata: usageFrom(delta.usage, source) } : {}) }) : '';
     }

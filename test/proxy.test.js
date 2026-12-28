@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createAdminConfig } from '../src/admin-config.js';
-import { createProxyHandler, createSelfTargetGuard } from '../src/proxy.js';
+import { createProxyHandler, createSelfTargetGuard, resolveTarget } from '../src/proxy.js';
 import { Store } from '../src/store.js';
 import { convertProtocolResponse, createSseProtocolBridge, fromOpenAiChatRequest, toOpenAiChatRequest } from '../src/protocol-bridge.js';
 import { startMockUpstream } from './mock-upstream.js';
@@ -74,6 +74,81 @@ function rawRequest(url, headers = {}) {
   });
 }
 
+test('GGC client model and text/system parts survive conversion to OCC and AMS', () => {
+  const gemini = {
+    systemInstruction: { parts: [{ text: 'system rules' }] },
+    contents: [{ role: 'user', parts: [{ text: 'hello' }] }],
+    generationConfig: { maxOutputTokens: 100 },
+  };
+  const occ = toOpenAiChatRequest(gemini, 'ggc', { model: 'gemini-client-model' });
+  assert.equal(occ.model, 'gemini-client-model');
+  assert.equal(occ.messages[0].content, 'system rules');
+  assert.equal(occ.messages[1].content, 'hello');
+
+  const anthropic = fromOpenAiChatRequest(occ, 'ams');
+  assert.equal(anthropic.system, 'system rules');
+  assert.deepEqual(anthropic.messages[0].content, [{ type: 'text', text: 'hello' }]);
+
+  const forcedRequest = {
+    model: 'gpt',
+    messages: [{ role: 'user', content: 'run lookup' }],
+    tools: [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object' } } }],
+    tool_choice: { type: 'function', function: { name: 'lookup' } },
+  };
+  const forced = fromOpenAiChatRequest(forcedRequest, 'ams');
+  assert.deepEqual(forced.tool_choice, { type: 'tool', name: 'lookup' });
+  const responses = fromOpenAiChatRequest(forcedRequest, 'ors');
+  assert.deepEqual(responses.tool_choice, { type: 'function', name: 'lookup' });
+  const geminiChoice = fromOpenAiChatRequest(forcedRequest, 'ggc');
+  assert.deepEqual(geminiChoice.toolConfig, {
+    functionCallingConfig: { mode: 'ANY', allowedFunctionNames: ['lookup'] },
+  });
+});
+
+test('GGC client request carries path model and valid text blocks to Anthropic', () => {
+  const source = toOpenAiChatRequest({
+    systemInstruction: { parts: [{ text: 'system rules' }] },
+    contents: [{ role: 'user', parts: [{ text: 'hello' }] }],
+  }, 'ggc', { model: 'gemini-path-model' });
+  const target = fromOpenAiChatRequest(source, 'ams');
+  assert.equal(target.model, 'gemini-path-model');
+  assert.equal(target.system, 'system rules');
+  assert.deepEqual(target.messages[0].content, [{ type: 'text', text: 'hello' }]);
+});
+
+test('Anthropic cache usage stays additive across protocol conversion', () => {
+  const converted = convertProtocolResponse({
+    id: 'cache-test',
+    type: 'message',
+    role: 'assistant',
+    content: [{ type: 'text', text: 'ok' }],
+    usage: { input_tokens: 10, cache_read_input_tokens: 3, cache_creation_input_tokens: 2, output_tokens: 4 },
+  }, 'ams', 'occ');
+  assert.equal(converted.usage.prompt_tokens, 15);
+  assert.equal(converted.usage.total_tokens, 19);
+
+  const anthropic = convertProtocolResponse({
+    id: 'openai-cache-test',
+    model: 'm',
+    choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 15, completion_tokens: 4, prompt_tokens_details: { cached_tokens: 3 }, cache_creation_input_tokens: 2 },
+  }, 'occ', 'ams');
+  assert.equal(anthropic.usage.input_tokens, 10);
+  assert.equal(anthropic.usage.cache_read_input_tokens, 3);
+  assert.equal(anthropic.usage.cache_creation_input_tokens, 2);
+});
+
+test('protocol route normalizes Gemini action casing and forwards source model', async () => {
+  const req = {
+    url: '/occ/https://api.example.test/v1beta/models/gemini-x:STREAMGENERATECONTENT',
+    headers: {},
+  };
+  const target = resolveTarget(req, { proxyPort: 8787, dashPort: 8788, defaultUpstream: '' }, new Set());
+  assert.equal(target.tokenflowProtocolRoute.clientProtocol, 'ggc');
+  assert.equal(target.tokenflowProtocolRoute.streaming, true);
+  assert.equal(target.pathname, '/v1/chat/completions');
+});
+
 test('protocol bridge preserves reasoning and maps OpenAI chat requests between protocols', () => {
   const responses = toOpenAiChatRequest({
     model: 'reasoning-model',
@@ -138,6 +213,28 @@ test('SSE bridge retains reasoning and tool-call deltas across protocols', () =>
   assert.match(output, /max_tokens|tool_use/);
 });
 
+test('ORS SSE completion emits one terminal chunk and does not duplicate arguments.done', () => {
+  const bridge = createSseProtocolBridge('ors', 'occ');
+  const events = [
+    { type: 'response.created', response: { id: 'resp-1', model: 'm' } },
+    { type: 'response.output_item.added', output_index: 0, item: { id: 'call-1', call_id: 'call-1', type: 'function_call', name: 'lookup', arguments: '' } },
+    { type: 'response.function_call_arguments.delta', output_index: 0, item_id: 'call-1', delta: '{"q":"x"}' },
+    { type: 'response.function_call_arguments.done', output_index: 0, item_id: 'call-1', arguments: '{"q":"x"}' },
+    { type: 'response.completed', response: { id: 'resp-1', status: 'completed' } },
+  ];
+  let output = '';
+  for (const event of events) output += bridge.push(Buffer.from(`data: ${JSON.stringify(event)}\n\n`))?.toString() || '';
+  output += bridge.finish()?.toString() || '';
+  const chunks = output.split(/\r?\n/)
+    .filter((line) => line.startsWith('data: ') && line.slice(6) !== '[DONE]')
+    .map((line) => JSON.parse(line.slice(6)));
+  const toolArgs = chunks.flatMap((chunk) => chunk.choices?.[0]?.delta?.tool_calls || [])
+    .map((call) => call.function?.arguments || '').join('');
+  assert.equal(toolArgs, '{"q":"x"}');
+  assert.equal(chunks.filter((chunk) => ['stop', 'tool_calls'].includes(chunk.choices?.[0]?.finish_reason)).length, 1);
+  assert.equal((output.match(/data: \[DONE\]/g) || []).length, 1);
+});
+
 test('SSE bridge accepts NDJSON chunks and maps to OpenAI Responses', () => {
   const bridge = createSseProtocolBridge('ggc', 'ors', 'gemini-test', { sourceFormat: 'ndjson' });
   let output = bridge.push(Buffer.from('{"candidates":[{"content":{"parts":[{"text":"hello"}]}}]}\n')).toString();
@@ -198,6 +295,83 @@ test('protocol-prefixed BaseURLs replace appended DSH endpoint and translate bot
   assert.equal(result.type, 'message');
   assert.equal(result.content[0].thinking, 'reasoning kept');
   assert.equal(result.content[1].text, 'hello');
+});
+
+test('protocol credentials are stripped on cross-origin redirects', async (t) => {
+  const { base } = await fixture(t);
+  const captured = [];
+  const sink = createServer((req, res) => {
+    const type = req.url.includes('/ams') ? 'ams' : 'ggc';
+    captured.push({ type, headers: req.headers });
+    const result = type === 'ams'
+      ? { id: 'msg-redirect', type: 'message', role: 'assistant', content: [{ type: 'text', text: 'ok' }], usage: { input_tokens: 1, output_tokens: 1 } }
+      : { modelVersion: 'gemini-test', candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 } };
+    const body = Buffer.from(JSON.stringify(result));
+    res.writeHead(200, { 'content-type': 'application/json', 'content-length': body.length });
+    res.end(body);
+  });
+  await new Promise((resolve) => sink.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => sink.close(resolve)));
+  const sinkBase = `http://127.0.0.1:${sink.address().port}`;
+  const redirector = createServer((req, res) => {
+    const protocol = req.url.includes('/messages') ? 'ams' : 'ggc';
+    res.writeHead(302, { location: `${sinkBase}/capture/${protocol}` });
+    res.end();
+  });
+  await new Promise((resolve) => redirector.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => redirector.close(resolve)));
+  const upstreamBase = `http://127.0.0.1:${redirector.address().port}`;
+
+  const ams = await fetch(`${base}/ams/${upstreamBase}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer anthropic-secret', 'x-goog-api-key': 'also-secret' },
+    body: JSON.stringify({ model: 'claude-test', messages: [{ role: 'user', content: 'hello' }], max_tokens: 16 }),
+  });
+  assert.equal(ams.status, 200);
+  await ams.text();
+
+  const ggc = await fetch(`${base}/ggc/${upstreamBase}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer gemini-secret', 'x-api-key': 'also-secret' },
+    body: JSON.stringify({ model: 'gemini-test', messages: [{ role: 'user', content: 'hello' }] }),
+  });
+  assert.equal(ggc.status, 200);
+  await ggc.text();
+  assert.equal(captured.length, 2);
+  for (const item of captured) {
+    assert.equal(item.headers.authorization, undefined);
+    assert.equal(item.headers['x-api-key'], undefined);
+    assert.equal(item.headers['x-goog-api-key'], undefined);
+  }
+});
+
+test('GGC URL model is preserved when translating to an Anthropic upstream', async (t) => {
+  const { base } = await fixture(t);
+  let received;
+  const upstream = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    received = { path: req.url, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) };
+    const payload = Buffer.from(JSON.stringify({
+      id: 'msg-from-ams', type: 'message', role: 'assistant', model: 'claude-test',
+      content: [{ type: 'text', text: 'ok' }], usage: { input_tokens: 1, output_tokens: 1 },
+    }));
+    res.writeHead(200, { 'content-type': 'application/json', 'content-length': payload.length });
+    res.end(payload);
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => upstream.close(resolve)));
+  const upstreamBase = `http://127.0.0.1:${upstream.address().port}/v1beta`;
+  const response = await fetch(`${base}/ams/${upstreamBase}/models/gemini-from-path:generateContent`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer secret' },
+    body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'hello' }] }] }),
+  });
+  assert.equal(response.status, 200);
+  await response.json();
+  assert.equal(received.path, '/v1/messages');
+  assert.equal(received.body.model, 'gemini-from-path');
+  assert.deepEqual(received.body.messages[0].content, [{ type: 'text', text: 'hello' }]);
 });
 
 test('protocol-prefixed GGC route maps OpenAI chat requests and Gemini response paths', async (t) => {
